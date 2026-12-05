@@ -137,7 +137,7 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
       [
         new RejectedPath
         {
-          Pattern = @"/(?:maven-metadata|archetype-catalog)\.xml(?:\.(?:sha1|md5|sha256|sha512|asc))?$",
+          Pattern = @"/(?:(?:maven-metadata|archetype-catalog)\.xml|[^/]+\.(?:pom|module))(?:\.(?:sha1|md5|sha256|sha512|asc))?$",
           Profiles = ["maven"],
           Message = "This alias is not a Maven repository; remove it from your repository list",
         },
@@ -1656,6 +1656,10 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
                "/real-custom-ttl/group/artifact/maven-metadata.xml.sha512",
                "/real-custom-ttl/group/artifact/maven-metadata.xml.asc",
                "/real-custom-ttl/archetype-catalog.xml",
+               // The coordinate-addressed names, which only a maven repository lays out.
+               "/real-custom-ttl/group/artifact/1.0/artifact-1.0.pom",
+               "/real-custom-ttl/group/artifact/1.0/artifact-1.0.pom.sha1",
+               "/real-custom-ttl/group/artifact/1.0/artifact-1.0.module",
                // A profile of another kind is no more entitled than no profile.
                "/real-npm/group/artifact/maven-metadata.xml",
                "/v2/real-docker/group/artifact/maven-metadata.xml",
@@ -1678,12 +1682,15 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
   [Fact]
   public async Task A_Non_Maven_Prefix_Still_Serves_Everything_Else()
   {
-    // A pom is Maven-only too and stays served, see the entry in appsettings.json.
-    await AssertGetResponse("/real-custom-ttl/group/artifact/1.0/artifact-1.0.pom", HttpStatusCode.NotFound,
-      (message, _) => AssertStatusHeader(message, CachingProxyStatus.NEGATIVE_MISS));
-
-    await AssertGetResponse("/real-custom-ttl/maven-metadata.xml.bak", HttpStatusCode.NotFound,
-      (message, _) => AssertStatusHeader(message, CachingProxyStatus.NEGATIVE_MISS));
+    // Names that merely contain a reserved one, or carry the extension mid-path, are not it.
+    foreach (var url in new[]
+             {
+               "/real-custom-ttl/maven-metadata.xml.bak",
+               "/real-custom-ttl/group/artifact-1.0.pom/a.jar",
+               "/real-custom-ttl/group/.pom",
+             })
+      await AssertGetResponse(url, HttpStatusCode.NotFound,
+        (message, _) => AssertStatusHeader(message, CachingProxyStatus.NEGATIVE_MISS));
 
     await AssertGetResponse("/real-custom-ttl/a.jar", HttpStatusCode.OK,
       (message, _) => AssertStatusHeader(message, CachingProxyStatus.MISS));
