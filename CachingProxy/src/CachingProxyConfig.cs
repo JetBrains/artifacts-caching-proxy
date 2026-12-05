@@ -184,6 +184,10 @@ public class CachingProxyConfig
   // prefix with no profile caches every path forever (the immutable default). Empty by default.
   public Dictionary<string, CachingProfile> CachingProfiles { get; init; } = new();
 
+  // Request shapes reserved to named caching profiles (see RejectedPath). Global rather than per profile:
+  // the prefixes that need stopping are mostly the ones carrying no profile at all.
+  public RejectedPath[] RejectedPaths { get; init; } = [];
+
   public string? UserAgentComment { get; init; }
 
   // The redirector URL the prefixes are served under (MRI-4855): a prefix's public root is this plus its

@@ -132,6 +132,16 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
           ]
         },
       },
+      // The shipped entry (appsettings.json).
+      RejectedPaths =
+      [
+        new RejectedPath
+        {
+          Pattern = @"/(?:maven-metadata|archetype-catalog)\.xml(?:\.(?:sha1|md5|sha256|sha512|asc))?$",
+          Profiles = ["maven"],
+          Message = "This alias is not a Maven repository; remove it from your repository list",
+        },
+      ],
       Prefixes =
       [
         "/repo1.maven.org/maven2",
@@ -1631,6 +1641,52 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
         AssertStatusHeader(message, CachingProxyStatus.HIT);
         Assert.Equal("public, max-age=3600", message.Headers.CacheControl?.ToString());
       });
+  }
+
+  [Fact]
+  public async Task Maven_Metadata_On_A_Non_Maven_Prefix_Is_Refused_Without_Asking_The_Upstream()
+  {
+    // The upstream serves this route, so the unchanged counter is what proves nothing was fetched.
+    var metadataRequestsBefore = myUpstreamServer.MavenMetadataRequestCount;
+
+    foreach (var url in new[]
+             {
+               "/real-custom-ttl/group/artifact/maven-metadata.xml",
+               "/real-custom-ttl/group/artifact/maven-metadata.xml.sha1",
+               "/real-custom-ttl/group/artifact/maven-metadata.xml.sha512",
+               "/real-custom-ttl/group/artifact/maven-metadata.xml.asc",
+               "/real-custom-ttl/archetype-catalog.xml",
+               // A profile of another kind is no more entitled than no profile.
+               "/real-npm/group/artifact/maven-metadata.xml",
+               "/v2/real-docker/group/artifact/maven-metadata.xml",
+             })
+      await AssertGetResponse(url, HttpStatusCode.BadRequest,
+        (message, bytes) =>
+        {
+          AssertStatusHeader(message, CachingProxyStatus.BAD_REQUEST);
+          Assert.Contains("not a Maven repository", Encoding.UTF8.GetString(bytes));
+        });
+
+    Assert.Equal(metadataRequestsBefore, myUpstreamServer.MavenMetadataRequestCount);
+
+    // Same path on the entitled prefix, served as before.
+    await AssertGetResponse("/real/group/artifact/maven-metadata.xml", HttpStatusCode.OK,
+      (message, _) => AssertStatusHeader(message, CachingProxyStatus.MISS));
+    Assert.Equal(metadataRequestsBefore + 1, myUpstreamServer.MavenMetadataRequestCount);
+  }
+
+  [Fact]
+  public async Task A_Non_Maven_Prefix_Still_Serves_Everything_Else()
+  {
+    // A pom is Maven-only too and stays served, see the entry in appsettings.json.
+    await AssertGetResponse("/real-custom-ttl/group/artifact/1.0/artifact-1.0.pom", HttpStatusCode.NotFound,
+      (message, _) => AssertStatusHeader(message, CachingProxyStatus.NEGATIVE_MISS));
+
+    await AssertGetResponse("/real-custom-ttl/maven-metadata.xml.bak", HttpStatusCode.NotFound,
+      (message, _) => AssertStatusHeader(message, CachingProxyStatus.NEGATIVE_MISS));
+
+    await AssertGetResponse("/real-custom-ttl/a.jar", HttpStatusCode.OK,
+      (message, _) => AssertStatusHeader(message, CachingProxyStatus.MISS));
   }
 
   [Fact]

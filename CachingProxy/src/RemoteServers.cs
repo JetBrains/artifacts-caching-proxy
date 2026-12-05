@@ -20,6 +20,7 @@ public partial class RemoteServers : EndpointDataSource
   {
     ValidateUpstreamAuth(config.UpstreamAuth);
     var publicUrl = ParsePublicUrl(config.PublicUrl);
+    var rejectedPaths = CompileRejectedPaths(config);
 
     // Parsed up front, so a prefix's rewrite can map the other prefixes' roots too.
     var parsed = config.Prefixes.Select(prefix => ParsePrefix(prefix, config.UpstreamAuth)).ToArray();
@@ -38,6 +39,7 @@ public partial class RemoteServers : EndpointDataSource
         throw new ArgumentException(
           $"Authenticated upstream '{remoteUri}' must use HTTPS except on loopback.");
       var profile = ResolveProfile(prefix.Profile, config.CachingProfiles);
+      var profileName = profile == null ? null : prefix.Profile;
       ValidateDefaultNamespace(prefix, profile);
       // Both are built from one fixed root: the namespace splice measures it, and a rewrite holds one per
       // prefix, which per owner and repository would be a cache keyed by whatever the caller sends.
@@ -54,13 +56,14 @@ public partial class RemoteServers : EndpointDataSource
       {
         // Non-null exactly when the profile resolved, so a blank name cannot reach the metric as an empty
         // label - which Prometheus reads as no label at all, forking a series off the "none" bucket.
-        ProfileName = profile == null ? null : prefix.Profile,
+        ProfileName = profileName,
         DefaultNamespace = prefix.DefaultNamespace,
         Retention = ParseRetention(prefix),
         UrlRewrite = publicUri == null ? null
           : new UpstreamUrlRewrite(remoteUri, publicUri, OtherRoots(config.Prefixes, parsed, i, publicUrl!)),
         UpstreamTemplate = template,
         AuthScopes = template == null ? [] : authScopes,
+        RejectedPaths = [.. rejectedPaths.Where(rejected => rejected.AppliesTo(profileName))],
       };
 
       logger.LogInformation("RemoteServer: {Prefix} -> {RemoteUri}, Auth: {Auth}, Profile: {Profile}, PublicUrl: {PublicUrl}, Retention: {Retention}",
@@ -110,6 +113,20 @@ public partial class RemoteServers : EndpointDataSource
   public bool HasGatedOciPrefix { get; }
 
   private const string PathParameterName = "path";
+
+  // An unknown profile name here binds the entry to the very prefixes it names as entitled, and the 400
+  // that follows is indistinguishable from an intended one.
+  private static RejectedPath[] CompileRejectedPaths(CachingProxyConfig config)
+  {
+    foreach (var rejected in config.RejectedPaths)
+      foreach (var name in rejected.Profiles)
+        if (!config.CachingProfiles.ContainsKey(name))
+          throw new ArgumentException(
+            $"RejectedPaths entry '{rejected.Pattern}' names unknown caching profile '{name}'. " +
+            $"Defined profiles: {string.Join(", ", config.CachingProfiles.Keys)}");
+
+    return [.. config.RejectedPaths.Select(static rejected => rejected.Compile())];
+  }
 
   // Resolve a prefix's profile name to its (compiled) CachingProfile. A missing name means no profile
   // (everything cached forever); a name that does not exist in the config is a misconfiguration and
@@ -390,6 +407,20 @@ public partial class RemoteServers : EndpointDataSource
 
     /// <summary>Every UpstreamAuth UrlPrefix with its entry, for a templated prefix to check against; empty otherwise.</summary>
     public IReadOnlyList<(string UrlPrefix, UpstreamAuth Auth)> AuthScopes { get; init; } = [];
+
+    /// <summary>The shapes this prefix is not entitled to serve, resolved at startup from its profile name.</summary>
+    public IReadOnlyList<RejectedPath> RejectedPaths { get; init; } = [];
+
+    /// <summary>The entry refusing <paramref name="requestPath"/> here, or null when it may be served.</summary>
+    public RejectedPath? RejectionFor(string requestPath)
+    {
+      // Indexed, not LINQ: on every request, and FirstOrDefault allocates an enumerator per call.
+      for (var i = 0; i < RejectedPaths.Count; i++)
+        if (RejectedPaths[i].IsMatch(requestPath))
+          return RejectedPaths[i];
+
+      return null;
+    }
 
     /// <summary>The configured upstream, the template included, for logs.</summary>
     public string Upstream => UpstreamTemplate == null ? RemoteUri.AbsoluteUri

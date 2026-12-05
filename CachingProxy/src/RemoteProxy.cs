@@ -58,7 +58,8 @@ public partial class RemoteProxy(
 
   /// <summary>
   /// Validates the request method (only GET/HEAD are allowed), the path (no traversal, only safe
-  /// characters) and that the path resolves to a target inside the prefix's configured upstream. On a
+  /// characters), that the prefix is entitled to the shape asked for (see <see cref="RejectedPath"/>) and
+  /// that the path resolves to a target inside the prefix's configured upstream. On a
   /// failure it writes the appropriate response (405 or 400 BAD_REQUEST) and returns <c>null</c>. Both this
   /// layer and storage middlewares (disk, S3) call it before doing any upstream/storage work so the checks
   /// are applied uniformly.
@@ -80,6 +81,14 @@ public partial class RemoteProxy(
     if (requestPath.Contains("..", StringComparison.Ordinal) || !OurGoodPathChars.IsMatch(requestPath))
     {
       await SetStatusAsync(context, CachingProxyStatus.BAD_REQUEST, CachedResponse.InvalidPath);
+      return null;
+    }
+
+    // Before any cache lookup or upstream fetch, and cached neither way: the verdict is about the alias,
+    // not the artifact, and must not outlive the prefix gaining the profile. See RejectedPath.
+    if (remoteServer.RejectionFor(requestPath) is { } rejection)
+    {
+      await SetStatusAsync(context, CachingProxyStatus.BAD_REQUEST, rejection.Response);
       return null;
     }
 

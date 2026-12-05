@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Text;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Routing;
@@ -755,6 +756,98 @@ public class RemoteServersTest
       UpstreamAuth = { ["org"] = new UpstreamAuth { UrlPrefixes = ["github.example.com/org/"], Username = "u", Password = "p" } },
     }));
   }
+
+  [Fact]
+  public void A_Rejected_Path_Binds_To_Every_Prefix_Its_Profiles_Do_Not_Name()
+  {
+    var servers = Build(RejectingConfig());
+
+    var entitled = servers.Single(server => server.Prefix == "/m");
+    Assert.Empty(entitled.RejectedPaths);
+    Assert.Null(entitled.RejectionFor("/m/org/foo/maven-metadata.xml"));
+
+    foreach (var prefix in new[] { "/n", "/plain" })
+    {
+      var refused = servers.Single(server => server.Prefix == prefix);
+      Assert.Single(refused.RejectedPaths);
+      var rejection = refused.RejectionFor($"{prefix}/org/foo/maven-metadata.xml");
+      Assert.NotNull(rejection);
+      Assert.Equal(HttpStatusCode.BadRequest, rejection!.Response.StatusCode);
+      Assert.Equal("wrong kind of repository", Encoding.UTF8.GetString(rejection.Response.Body!));
+
+      Assert.Null(refused.RejectionFor($"{prefix}/org/foo/1.0/foo-1.0.jar"));
+      Assert.Null(refused.RejectionFor($"{prefix}/maven-metadata.xml.bak"));
+    }
+  }
+
+  [Fact]
+  public void A_Rejected_Path_Entitling_No_Profile_Takes_The_Shape_Out_Of_Service()
+  {
+    // Empty Profiles is a retirement, not a no-op.
+    var servers = Build(new CachingProxyConfig
+    {
+      CachingProfiles = { ["maven"] = new CachingProfile() },
+      RejectedPaths = [new RejectedPath { Pattern = @"/retired\.xml$" }],
+      Prefixes = [new CachingProxyPrefix("/m=a", Profile: "maven"), "/plain=b"],
+    });
+
+    foreach (var server in servers)
+    {
+      var rejection = server.RejectionFor($"{server.Prefix}/retired.xml");
+      Assert.NotNull(rejection);
+      Assert.NotEmpty(rejection!.Response.Body!);
+    }
+  }
+
+  [Fact]
+  public void A_Rejected_Path_Naming_An_Unknown_Profile_Is_Refused_At_Startup()
+  {
+    // A typo binds the entry to the prefixes it names as entitled, and the 400 looks intended.
+    var config = new CachingProxyConfig
+    {
+      CachingProfiles = { ["maven"] = new CachingProfile() },
+      RejectedPaths = [new RejectedPath { Pattern = @"/maven-metadata\.xml$", Profiles = ["mavan"] }],
+      Prefixes = ["/a"],
+    };
+
+    var error = Assert.Throws<ArgumentException>(() => new RemoteServers(config, new NullLogger<RemoteServers>()));
+
+    Assert.Contains("mavan", error.Message);
+    Assert.Contains("maven", error.Message);
+  }
+
+  [Fact]
+  public void A_Rejected_Path_With_An_Unparseable_Pattern_Is_Refused_At_Startup() =>
+    Assert.ThrowsAny<ArgumentException>(() => Build(new CachingProxyConfig
+    {
+      RejectedPaths = [new RejectedPath { Pattern = "/unbalanced((" }],
+      Prefixes = ["/a"],
+    }));
+
+  // Three prefixes: entitled, profiled otherwise, unprofiled.
+  private static CachingProxyConfig RejectingConfig() => new()
+  {
+    CachingProfiles =
+    {
+      ["maven"] = new CachingProfile(),
+      ["npm"] = new CachingProfile(),
+    },
+    RejectedPaths =
+    [
+      new RejectedPath
+      {
+        Pattern = @"/(?:maven-metadata|archetype-catalog)\.xml(?:\.(?:sha1|md5|sha256|sha512|asc))?$",
+        Profiles = ["maven"],
+        Message = "wrong kind of repository",
+      },
+    ],
+    Prefixes =
+    [
+      new CachingProxyPrefix("/m=a", Profile: "maven"),
+      new CachingProxyPrefix("/n=b", Profile: "npm"),
+      "/plain=c",
+    ],
+  };
 
   // Collects what RemoteServers logged at Warning or above, so a startup misconfiguration can be asserted
   // on. The per-prefix Information lines are dropped, since IsEnabled gates them out.
