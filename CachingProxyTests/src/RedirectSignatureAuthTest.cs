@@ -45,8 +45,6 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
   private const string SigningKey = "super-secret-shared-hmac-key-32bytes";
   // A second, distinct key of legal length, used for the rotation-overlap tests below.
   private const string RotatedSigningKey = "the-next-shared-hmac-key-32bytes-ok";
-  // MRI-6068: the edge's own key. The proxy never holds this one in production; the tests need it only
-  // to produce a well-formed cr_esig.
   private const string EdgeKey = "the-edge-only-hmac-key-32bytes-ok";
 
   private readonly RSA myRsa = RSA.Create(2048);
@@ -201,9 +199,7 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
       response.Headers.Location?.ToString());
   }
 
-  // MRI-6068: the edge verifies a parameter of its own, cr_esig, with a key this proxy does not hold. The
-  // proxy's whole job is to leave it out of the payload it rebuilds and out of anything it forwards - an
-  // unstripped cr_esig lands inside the signed string and 401s every signed request.
+  // MRI-6068: an unstripped cr_esig lands inside the signed payload and 401s every signed request.
 
   [Fact]
   public async Task Signature_With_An_Edge_Parameter_Is_Served()
@@ -219,8 +215,6 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
   [Fact]
   public async Task Edge_Parameter_Is_Not_Verified_Here()
   {
-    // Whatever cr_esig says is the edge's business. The proxy holds no key for it and must not start
-    // failing requests on it.
     using var client = myProxyHost!.GetTestServer().CreateClient();
 
     var response = await client.GetAsync(Sign("/private/one.jar") + "&cr_esig=not-a-signature");
@@ -244,8 +238,6 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
   [Fact]
   public async Task Expired_Signature_With_An_Edge_Parameter_Is_Sent_Back_Without_It()
   {
-    // The renew URL goes back to the redirector, which mints a fresh pair. Carrying the stale edge
-    // parameter along would leave it inside the query the redirector signs next.
     using var client = myProxyHost!.GetTestServer().CreateClient();
 
     var response = await client.GetAsync(
@@ -701,9 +693,8 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
 
   // Faithful C# port of the redirector's auth.lua signing: sig = base64url(HMAC-SHA256(key,
   // path_and_query + "\n" + exp)), URL-safe base64 without padding, cr_exp/cr_sig appended last.
-  // With edgeKey, MRI-6068's edge parameter follows them: cr_esig = base64url(HMAC-SHA256(edgeKey,
-  // path_and_query + "\n" + exp + "\n" + cr_sig)). It binds the signature, so the edge key alone mints
-  // nothing. This proxy never verifies it.
+  // With edgeKey, cr_esig follows them: base64url(HMAC-SHA256(edgeKey, path_and_query + "\n" + exp
+  // + "\n" + cr_sig)).
   private static string Sign(string pathAndQuery, string key = SigningKey, DateTimeOffset? expiry = null,
     string? edgeKey = null)
   {

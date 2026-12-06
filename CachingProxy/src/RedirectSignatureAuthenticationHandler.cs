@@ -58,11 +58,6 @@ public sealed class RedirectSignatureAuthenticationHandler(
   public const string ExpiryQueryParam = "cr_exp";
   public const string SignatureQueryParam = "cr_sig";
 
-  /// <summary>
-  /// MRI-6068: the CloudFront function's own HMAC over this request. This proxy holds no key for it and
-  /// never verifies it; it is named here only so it is stripped like the pair above - it is not part of the
-  /// signed payload, and forwarding it to an origin would disclose the edge credential.
-  /// </summary>
   public const string EdgeSignatureQueryParam = "cr_esig";
 
   /// <summary>
