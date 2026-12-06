@@ -45,6 +45,9 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
   private const string SigningKey = "super-secret-shared-hmac-key-32bytes";
   // A second, distinct key of legal length, used for the rotation-overlap tests below.
   private const string RotatedSigningKey = "the-next-shared-hmac-key-32bytes-ok";
+  // MRI-6068: the edge's own key. The proxy never holds this one in production; the tests need it only
+  // to produce a well-formed cr_esig.
+  private const string EdgeKey = "the-edge-only-hmac-key-32bytes-ok";
 
   private readonly RSA myRsa = RSA.Create(2048);
   private const string Kid = "test-key-1";
@@ -195,6 +198,61 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
 
     Assert.Equal(HttpStatusCode.RedirectKeepVerb, response.StatusCode);
     Assert.Equal($"{UrlOf(myUpstreamServer)}secure/-/v1/search?text=express&size=1",
+      response.Headers.Location?.ToString());
+  }
+
+  // MRI-6068: the edge verifies a parameter of its own, cr_esig, with a key this proxy does not hold. The
+  // proxy's whole job is to leave it out of the payload it rebuilds and out of anything it forwards - an
+  // unstripped cr_esig lands inside the signed string and 401s every signed request.
+
+  [Fact]
+  public async Task Signature_With_An_Edge_Parameter_Is_Served()
+  {
+    using var client = myProxyHost!.GetTestServer().CreateClient();
+
+    var response = await client.GetAsync(Sign("/private/one.jar", edgeKey: EdgeKey));
+
+    Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    Assert.Equal("artifact-body", await response.Content.ReadAsStringAsync());
+  }
+
+  [Fact]
+  public async Task Edge_Parameter_Is_Not_Verified_Here()
+  {
+    // Whatever cr_esig says is the edge's business. The proxy holds no key for it and must not start
+    // failing requests on it.
+    using var client = myProxyHost!.GetTestServer().CreateClient();
+
+    var response = await client.GetAsync(Sign("/private/one.jar") + "&cr_esig=not-a-signature");
+
+    Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+  }
+
+  [Fact]
+  public async Task Redirect_Location_Drops_The_Edge_Parameter()
+  {
+    using var client = myProxyHost!.GetTestServer().CreateClient();
+
+    var response = await client.GetAsync(
+      Sign("/private-redirect/-/v1/search?text=express&size=1", edgeKey: EdgeKey));
+
+    Assert.Equal(HttpStatusCode.RedirectKeepVerb, response.StatusCode);
+    Assert.Equal($"{UrlOf(myUpstreamServer)}secure/-/v1/search?text=express&size=1",
+      response.Headers.Location?.ToString());
+  }
+
+  [Fact]
+  public async Task Expired_Signature_With_An_Edge_Parameter_Is_Sent_Back_Without_It()
+  {
+    // The renew URL goes back to the redirector, which mints a fresh pair. Carrying the stale edge
+    // parameter along would leave it inside the query the redirector signs next.
+    using var client = myProxyHost!.GetTestServer().CreateClient();
+
+    var response = await client.GetAsync(
+      Sign("/private/one.jar", expiry: DateTimeOffset.UtcNow.AddMinutes(-5), edgeKey: EdgeKey));
+
+    Assert.Equal(HttpStatusCode.TemporaryRedirect, response.StatusCode);
+    Assert.Equal("https://cache-redirector.example.test/private/one.jar",
       response.Headers.Location?.ToString());
   }
 
@@ -643,13 +701,23 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
 
   // Faithful C# port of the redirector's auth.lua signing: sig = base64url(HMAC-SHA256(key,
   // path_and_query + "\n" + exp)), URL-safe base64 without padding, cr_exp/cr_sig appended last.
-  private static string Sign(string pathAndQuery, string key = SigningKey, DateTimeOffset? expiry = null)
+  // With edgeKey, MRI-6068's edge parameter follows them: cr_esig = base64url(HMAC-SHA256(edgeKey,
+  // path_and_query + "\n" + exp + "\n" + cr_sig)). It binds the signature, so the edge key alone mints
+  // nothing. This proxy never verifies it.
+  private static string Sign(string pathAndQuery, string key = SigningKey, DateTimeOffset? expiry = null,
+    string? edgeKey = null)
   {
     var exp = (expiry ?? DateTimeOffset.UtcNow.AddMinutes(5)).ToUnixTimeSeconds();
     var mac = HMACSHA256.HashData(Encoding.UTF8.GetBytes(key), Encoding.UTF8.GetBytes($"{pathAndQuery}\n{exp}"));
     var sig = Base64UrlEncoder.Encode(mac);
     var separator = pathAndQuery.Contains('?') ? '&' : '?';
-    return $"{pathAndQuery}{separator}cr_exp={exp}&cr_sig={sig}";
+    var signed = $"{pathAndQuery}{separator}cr_exp={exp}&cr_sig={sig}";
+    if (edgeKey == null)
+      return signed;
+
+    var edgeMac = HMACSHA256.HashData(
+      Encoding.UTF8.GetBytes(edgeKey), Encoding.UTF8.GetBytes($"{pathAndQuery}\n{exp}\n{sig}"));
+    return $"{signed}&cr_esig={Base64UrlEncoder.Encode(edgeMac)}";
   }
 
   private string MintToken()

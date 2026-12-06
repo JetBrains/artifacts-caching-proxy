@@ -59,6 +59,13 @@ public sealed class RedirectSignatureAuthenticationHandler(
   public const string SignatureQueryParam = "cr_sig";
 
   /// <summary>
+  /// MRI-6068: the CloudFront function's own HMAC over this request. This proxy holds no key for it and
+  /// never verifies it; it is named here only so it is stripped like the pair above - it is not part of the
+  /// signed payload, and forwarding it to an origin would disclose the edge credential.
+  /// </summary>
+  public const string EdgeSignatureQueryParam = "cr_esig";
+
+  /// <summary>
   /// MRI-4855: the host of the redirector deployment that signed the request, when it is not the one
   /// <see cref="CachingProxyConfig.PublicUrl"/> names. Sandbox and Production share this proxy, so this is how a link it
   /// rewrites leads back to Sandbox. Unlike the other two it is covered by the signature, and it is honoured
@@ -215,11 +222,11 @@ public sealed class RedirectSignatureAuthenticationHandler(
 
   /// <summary>
   /// The request's own query string, in <c>?a=1</c> form and empty when nothing is left, with the
-  /// <c>cr_exp</c>/<c>cr_sig</c> pair removed. Those two are a credential for <i>this</i> proxy, minted
-  /// for one path and one expiry, so anything that forwards a query somewhere else - a Redirect rule's
-  /// <c>Location</c>, see <see cref="RemoteProxy"/> - has to drop them first: sent on they would both
-  /// disclose our signature to the origin and leave it replayable here until it expires. <c>cr_host</c> goes
-  /// too: it is ours, and means nothing to an origin.
+  /// <c>cr_exp</c>/<c>cr_sig</c>/<c>cr_esig</c> parameters removed. Those are a credential for <i>this</i>
+  /// proxy and its edge, minted for one path and one expiry, so anything that forwards a query somewhere
+  /// else - a Redirect rule's <c>Location</c>, see <see cref="RemoteProxy"/> - has to drop them first: sent
+  /// on they would both disclose our signature to the origin and leave it replayable here until it expires.
+  /// <c>cr_host</c> goes too: it is ours, and means nothing to an origin.
   /// </summary>
   public static string QueryWithoutSignatureParams(HttpRequest request)
   {
@@ -231,7 +238,7 @@ public sealed class RedirectSignatureAuthenticationHandler(
     return kept.Length > 0 ? $"?{kept}" : "";
   }
 
-  // The query segments, verbatim and in order, minus the two cr_* parameters, and minus cr_host when
+  // The query segments, verbatim and in order, minus the cr_* signature parameters, and minus cr_host when
   // dropPublicHost (it is signed, so the payload keeps it). Takes and returns a query without its leading '?'.
   private static string KeepNonSignatureParams(string query, bool dropPublicHost)
   {
@@ -240,7 +247,8 @@ public sealed class RedirectSignatureAuthenticationHandler(
     {
       var eq = segment.IndexOf('=');
       var name = eq < 0 ? segment : segment[..eq];
-      if (name is ExpiryQueryParam or SignatureQueryParam || (dropPublicHost && name == PublicHostQueryParam))
+      if (name is ExpiryQueryParam or SignatureQueryParam or EdgeSignatureQueryParam ||
+          (dropPublicHost && name == PublicHostQueryParam))
         continue;
       if (kept.Length > 0)
         kept.Append('&');
