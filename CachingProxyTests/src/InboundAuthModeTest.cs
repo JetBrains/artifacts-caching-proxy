@@ -17,6 +17,8 @@ namespace JetBrains.CachingProxy.Tests;
 public class InboundAuthModeTest
 {
   private const string SignatureKey = "super-secret-shared-hmac-key-32bytes";
+  private const string PublicKey =
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpzTSnFiVXCMtYRzXu+jZyxEmFBsBYbUNK6VQEk91++ibfM97gjSfNydEgWrgP+hPhKdiIVfUbqJAQRXS/1/E3A==";
 
   private static void Configure(params (string Key, string Value)[] settings)
   {
@@ -31,6 +33,20 @@ public class InboundAuthModeTest
   {
     // The deployed shape: no Issuer/Audiences/JwksUrl at all, so no JWT is accepted here.
     Configure(("RedirectSignature:Key", SignatureKey));
+  }
+
+  [Fact]
+  public void The_Public_Key_Alone_Is_A_Complete_Configuration()
+  {
+    // MRI-6068 stage 2, after the HMAC key is retired: this proxy holds nothing that can mint a signature.
+    Configure(("RedirectSignature:PublicKeys", PublicKey));
+  }
+
+  [Fact]
+  public void A_Signature_Section_With_No_Key_At_All_Is_Rejected()
+  {
+    var exception = Assert.Throws<ArgumentException>(() => Configure(("RedirectSignature:MaxLifetime", "00:05:00")));
+    Assert.Contains("needs Key, PublicKeys, or both", exception.Message);
   }
 
   [Fact]

@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -20,9 +21,11 @@ public class RedirectSignatureOptions : AuthenticationSchemeOptions
   // whenever this scheme is registered.
   public CachingProxyConfig.RedirectSignatureConfig Config { get; set; } = null!;
 
-  // Config.Key parsed and validated once at startup, so the per-request path never re-encodes key
-  // material. Non-null whenever this scheme is registered.
-  public RedirectSignatureKeyRing KeyRing { get; set; } = null!;
+  // Config.Key and Config.PublicKeys parsed and validated once at startup, so the per-request path
+  // never re-encodes key material. At least one is non-null whenever this scheme is registered.
+  public RedirectSignatureKeyRing? KeyRing { get; set; }
+
+  public RedirectSignaturePublicKeyRing? PublicKeyRing { get; set; }
 
   public string? Challenge { get; set; }
 
@@ -103,14 +106,14 @@ public sealed class RedirectSignatureAuthenticationHandler(
     if (expiryUnixSeconds > nowUnixSeconds + Options.Config.MaxLifetime.TotalSeconds + Options.Config.ClockSkew.TotalSeconds)
       return Fail("signature expiry exceeds the maximum lifetime");
 
-    if (MatchingKey(signature, expiry) is not { } i)
+    var outcome = MatchingKey(signature, expiry, out var keyRole, out var keyFingerprint);
+    if (outcome == SignatureCheck.Malformed)
       return Fail("cr_sig is not valid base64url");
 
-    var keys = Options.KeyRing.Keys;
-    if (i >= 0)
+    if (outcome == SignatureCheck.Matched)
     {
       // Counted, not logged: a retiring-key match is a successful request on every artifact fetch.
-      metrics.IncrementRedirectSignatureVerification(i == 0 ? "active" : "retiring", keys[i].Fingerprint);
+      metrics.IncrementRedirectSignatureVerification(keyRole, keyFingerprint);
 
       // Only a DNS name: it becomes the authority of the links we store. A signed bad value is a redirector
       // bug, so the request is still served, with the configured host.
@@ -133,14 +136,23 @@ public sealed class RedirectSignatureAuthenticationHandler(
     // Its own metric tag because mid-rotation this means the steps ran out of order — the signer moved to
     // a key never staged here. The ring's fingerprints are not secret, so log them to make that visible.
     metrics.IncrementRedirectSignatureVerification("mismatch", "none");
-    return Fail($"signature mismatch (tried {keys.Length} key(s), fingerprints: {Options.KeyRing})");
+    return Fail($"signature mismatch (fingerprints: {RingFingerprints()})");
   }
 
-  // The index of the ring key the signature verifies with, -1 for none, or null when cr_sig is not base64url.
-  // Try each key: the first is the active one, any later one a retiring key still honoured mid-rotation.
-  // Each comparison is constant-time; the number of them reveals only which key matched, not secret.
-  private int? MatchingKey(string signature, string expiry)
+  private string RingFingerprints() => string.Join(", ",
+    new[] { Options.KeyRing?.ToString(), Options.PublicKeyRing?.ToString() }.Where(one => one != null));
+
+  private enum SignatureCheck { Malformed, Mismatch, Matched }
+
+  // Try each key: the first of a ring is the active one, any later one a retiring key still honoured
+  // mid-rotation. HMAC comparisons are constant-time; the number of them reveals only which key
+  // matched, not secret. The two rings are tried in turn because a signature carries nothing that says
+  // which kind it is, and both are live while the redirector moves between them.
+  private SignatureCheck MatchingKey(string signature, string expiry, out string role, out string fingerprint)
   {
+    role = "";
+    fingerprint = "";
+
     byte[] providedSignature;
     try
     {
@@ -148,15 +160,32 @@ public sealed class RedirectSignatureAuthenticationHandler(
     }
     catch (Exception)
     {
-      return null;
+      return SignatureCheck.Malformed;
     }
 
     var signedPayload = Encoding.UTF8.GetBytes($"{PathAndQueryWithoutSignatureParams()}\n{expiry}");
-    var keys = Options.KeyRing.Keys;
+
+    var keys = Options.KeyRing?.Keys ?? [];
     for (var i = 0; i < keys.Length; i++)
       if (CryptographicOperations.FixedTimeEquals(providedSignature, HMACSHA256.HashData(keys[i].Bytes, signedPayload)))
-        return i;
-    return -1;
+      {
+        role = i == 0 ? "active" : "retiring";
+        fingerprint = keys[i].Fingerprint;
+        return SignatureCheck.Matched;
+      }
+
+    if (Options.PublicKeyRing is { } publicKeys)
+    {
+      var i = publicKeys.Matching(providedSignature, signedPayload);
+      if (i >= 0)
+      {
+        role = i == 0 ? "active" : "retiring";
+        fingerprint = publicKeys.Keys[i].Fingerprint;
+        return SignatureCheck.Matched;
+      }
+    }
+
+    return SignatureCheck.Mismatch;
   }
 
   /// <summary>
@@ -166,7 +195,8 @@ public sealed class RedirectSignatureAuthenticationHandler(
   /// </summary>
   private AuthenticateResult Expired(string signature, string expiry)
   {
-    if (MatchingKey(signature, expiry) is not >= 0 || RedirectorUrlForThisRequest() is not { } renewAt)
+    if (MatchingKey(signature, expiry, out _, out _) != SignatureCheck.Matched ||
+        RedirectorUrlForThisRequest() is not { } renewAt)
       return Fail("signature expired");
 
     Context.Items[RenewAtItemKey] = renewAt;

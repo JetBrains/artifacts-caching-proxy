@@ -103,7 +103,12 @@ public class CachingProxyConfig
     // flag day. Both sides parse the value identically, so the same string goes to both accounts, and a
     // lone key is a one-element ring. See RedirectSignatureKeyRing and the redirector repo's
     // docs/design/MRI-3622-private-caching-proxy.md.
-    public required string Key { get; init; }
+    public string? Key { get; init; }
+
+    // ECDSA P-256 public keys, base64 of the SubjectPublicKeyInfo DER, whitespace-separated. Same ring
+    // semantics as Key, and the two are accepted together while the redirector moves from one to the
+    // other. Not a secret: see RedirectSignaturePublicKeyRing.
+    public string? PublicKeys { get; init; }
 
     // Reject correctly signed URLs that claim an unexpectedly distant expiry. This limits replay if a
     // redirect URL leaks and prevents a buggy redirector from accidentally minting effectively permanent

@@ -279,9 +279,17 @@ public static class AuthExtensions
 
     // Parsed and validated once here, so the per-request path never touches raw key text.
     RedirectSignatureKeyRing? keyRing = null;
+    RedirectSignaturePublicKeyRing? publicKeyRing = null;
     if (inboundAuth.RedirectSignature is { } signatureConfig)
     {
-      keyRing = RedirectSignatureKeyRing.Parse(signatureConfig.Key);
+      if (string.IsNullOrWhiteSpace(signatureConfig.Key) && string.IsNullOrWhiteSpace(signatureConfig.PublicKeys))
+        throw new ArgumentException(
+          "InboundAuth.RedirectSignature needs Key, PublicKeys, or both: with neither, no signature " +
+          "could ever verify and every gated prefix would answer 401.");
+      if (!string.IsNullOrWhiteSpace(signatureConfig.Key))
+        keyRing = RedirectSignatureKeyRing.Parse(signatureConfig.Key);
+      if (!string.IsNullOrWhiteSpace(signatureConfig.PublicKeys))
+        publicKeyRing = RedirectSignaturePublicKeyRing.Parse(signatureConfig.PublicKeys);
       if (signatureConfig.MaxLifetime <= TimeSpan.Zero)
         throw new ArgumentException("InboundAuth.RedirectSignature.MaxLifetime must be positive.");
       if (signatureConfig.ClockSkew < TimeSpan.Zero)
@@ -326,7 +334,8 @@ public static class AuthExtensions
           options =>
           {
             options.Config = redirectSignature;
-            options.KeyRing = keyRing!;
+            options.KeyRing = keyRing;
+            options.PublicKeyRing = publicKeyRing;
             options.Challenge = basicChallenge;
             options.RedirectorUrl = RemoteServers.ParsePublicUrl(cachingProxyConfig!.PublicUrl);
           });

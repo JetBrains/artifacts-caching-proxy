@@ -48,6 +48,8 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
   private const string EdgeKey = "the-edge-only-hmac-key-32bytes-ok";
 
   private readonly RSA myRsa = RSA.Create(2048);
+  private readonly ECDsa mySigningPair = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+  private readonly ECDsa myOtherPair = ECDsa.Create(ECCurve.NamedCurves.nistP256);
   private const string Kid = "test-key-1";
 
   private readonly WebApplication myAuthServer;
@@ -645,6 +647,108 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
     });
   }
 
+  // MRI-6068 stage 2: the same scheme verified with a public key, so no proxy holds the key that mints
+  // signatures. Both kinds are accepted while the redirector moves from one to the other.
+
+  [Fact]
+  public async Task Ecdsa_Signature_Is_Served()
+  {
+    await WithPublicKeyRing(null, PublicKeyOf(mySigningPair), async client =>
+    {
+      var response = await client.GetAsync(SignEcdsa("/private/one.jar", mySigningPair));
+
+      Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+      Assert.Equal("artifact-body", await response.Content.ReadAsStringAsync());
+    });
+  }
+
+  [Fact]
+  public async Task Ecdsa_Signature_With_Existing_Query_Is_Served()
+  {
+    await WithPublicKeyRing(null, PublicKeyOf(mySigningPair), async client =>
+    {
+      var response = await client.GetAsync(
+        SignEcdsa("/private/one.jar?classifier=sources&ext=jar", mySigningPair));
+
+      Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    });
+  }
+
+  [Fact]
+  public async Task Both_Kinds_Verify_While_The_Signer_Moves()
+  {
+    await WithPublicKeyRing(SigningKey, PublicKeyOf(mySigningPair), async client =>
+    {
+      var hmac = await client.GetAsync(Sign("/private/one.jar"));
+      var ecdsa = await client.GetAsync(SignEcdsa("/private/one.jar", mySigningPair));
+
+      Assert.Equal(HttpStatusCode.OK, hmac.StatusCode);
+      Assert.Equal(HttpStatusCode.OK, ecdsa.StatusCode);
+    });
+  }
+
+  [Fact]
+  public async Task Hmac_Signature_Is_Unauthorized_Once_Only_Public_Keys_Remain()
+  {
+    // The last rotation step: dropping Key must actually revoke it.
+    await WithPublicKeyRing(null, PublicKeyOf(mySigningPair), async client =>
+    {
+      var response = await client.GetAsync(Sign("/private/one.jar"));
+
+      Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    });
+  }
+
+  [Fact]
+  public async Task Ecdsa_Signature_From_Another_Key_Is_Unauthorized()
+  {
+    await WithPublicKeyRing(null, PublicKeyOf(mySigningPair), async client =>
+    {
+      var response = await client.GetAsync(SignEcdsa("/private/one.jar", myOtherPair));
+
+      Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    });
+  }
+
+  [Fact]
+  public async Task Tampered_Path_Is_Unauthorized_With_An_Ecdsa_Signature()
+  {
+    await WithPublicKeyRing(null, PublicKeyOf(mySigningPair), async client =>
+    {
+      var signed = SignEcdsa("/private/one.jar", mySigningPair).Replace("one.jar", "two.jar");
+
+      var response = await client.GetAsync(signed);
+
+      Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    });
+  }
+
+  [Fact]
+  public async Task Ecdsa_Signature_From_A_Retiring_Key_Is_Served_During_Rotation()
+  {
+    var ring = $"{PublicKeyOf(myOtherPair)} {PublicKeyOf(mySigningPair)}";
+    await WithPublicKeyRing(null, ring, async client =>
+    {
+      var response = await client.GetAsync(SignEcdsa("/private/one.jar", mySigningPair));
+
+      Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    });
+  }
+
+  [Fact]
+  public async Task Expired_Ecdsa_Signature_Of_Ours_Is_Sent_Back_To_The_Redirector()
+  {
+    await WithPublicKeyRing(null, PublicKeyOf(mySigningPair), async client =>
+    {
+      var response = await client.GetAsync(
+        SignEcdsa("/private/one.jar", mySigningPair, DateTimeOffset.UtcNow.AddMinutes(-5)));
+
+      Assert.Equal(HttpStatusCode.TemporaryRedirect, response.StatusCode);
+      Assert.Equal("https://cache-redirector.example.test/private/one.jar",
+        response.Headers.Location?.ToString());
+    });
+  }
+
   [Fact]
   public async Task Tampered_Path_Is_Unauthorized_With_A_Multi_Key_Ring()
   {
@@ -711,6 +815,34 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
     return $"{signed}&cr_esig={Base64UrlEncoder.Encode(edgeMac)}";
   }
 
+  // The redirector's ECDSA signing (MRI-6068 stage 2): raw r||s, base64url, over the same payload.
+  private static string SignEcdsa(string pathAndQuery, ECDsa pair, DateTimeOffset? expiry = null)
+  {
+    var exp = (expiry ?? DateTimeOffset.UtcNow.AddMinutes(5)).ToUnixTimeSeconds();
+    var signature = pair.SignData(Encoding.UTF8.GetBytes($"{pathAndQuery}\n{exp}"),
+      HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+    var separator = pathAndQuery.Contains('?') ? '&' : '?';
+    return $"{pathAndQuery}{separator}cr_exp={exp}&cr_sig={Base64UrlEncoder.Encode(signature)}";
+  }
+
+  // What the deployment configures: base64 of the SubjectPublicKeyInfo DER.
+  private static string PublicKeyOf(ECDsa pair) => Convert.ToBase64String(pair.ExportSubjectPublicKeyInfo());
+
+  private async Task WithPublicKeyRing(string? hmacRing, string publicRing, Func<HttpClient, Task> body)
+  {
+    using var host = BuildProxyHost(BuildConfig(signatureKey: hmacRing, publicKeys: publicRing));
+    await host.StartAsync();
+    try
+    {
+      using var client = host.GetTestServer().CreateClient();
+      await body(client);
+    }
+    finally
+    {
+      await host.StopAsync();
+    }
+  }
+
   private string MintToken()
   {
     var key = new RsaSecurityKey(myRsa) { KeyId = Kid };
@@ -746,7 +878,8 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
   }
 
   private CachingProxyConfig BuildConfig(
-    bool withSignature = true, string signatureKey = SigningKey, bool withJwt = true,
+    bool withSignature = true, string? signatureKey = SigningKey, string? publicKeys = null,
+    bool withJwt = true,
     string? publicUrl = ConfiguredPublicUrl)
   {
     var upstreamUrl = UrlOf(myUpstreamServer);
@@ -788,7 +921,7 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
         Audiences = withJwt ? new[] { Audience } : null,
         JwksUrl = withJwt ? new Uri(UrlOf(myAuthServer), "jwks.json") : null,
         RedirectSignature = withSignature
-          ? new CachingProxyConfig.RedirectSignatureConfig { Key = signatureKey }
+          ? new CachingProxyConfig.RedirectSignatureConfig { Key = signatureKey, PublicKeys = publicKeys }
           : null,
       },
     };
