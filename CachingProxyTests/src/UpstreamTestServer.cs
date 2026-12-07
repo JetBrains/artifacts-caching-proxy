@@ -354,6 +354,13 @@ public class UpstreamTestServer : IAsyncLifetime
         res.StatusCode = StatusCodes.Status405MethodNotAllowed;
         return res.WriteAsync("Method Not Allowed");
       })
+      // An upstream that refuses the path shape rather than the artifact: Artifactory answers a SNAPSHOT
+      // path asked of a release-only repository with a 409, not a 404.
+      .MapGet("409.jar", (req, res, data) =>
+      {
+        res.StatusCode = StatusCodes.Status409Conflict;
+        return res.WriteAsync("Conflict");
+      })
       // A rate-limited upstream, as GAR answers once its upstream read quota is spent.
       .MapGet("429.jar", (req, res, data) =>
       {

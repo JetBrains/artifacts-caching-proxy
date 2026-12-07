@@ -161,6 +161,12 @@ public partial class RemoteProxy(
     _ => HttpStatusCode.NotFound,
   };
 
+  // Artifactory answers a SNAPSHOT path asked of a release-only repository with a 409 ("conflict in
+  // the snapshot release handling policy"), not a 404. It still means "not here": a client fans a
+  // resolve out over every repository on its list, so these arrive in bulk and say nothing about the
+  // upstream. Masked to a 404 like any other non-success, but not worth a warning.
+  private static bool IsExpectedNegative(HttpStatusCode upstream) => upstream is HttpStatusCode.Conflict;
+
   /// <summary>
   /// Processes a request against the given remote server: handles redirects, in-memory cache
   /// hits, the upstream request and its validation (including Content-Encoding). Writes the full
@@ -304,7 +310,7 @@ public partial class RemoteProxy(
         switch (statusCode)
         {
           case HttpStatusCode.TooManyRequests:
-          case HttpStatusCode.NotFound when statusCode != response.StatusCode:
+          case HttpStatusCode.NotFound when statusCode != response.StatusCode && !IsExpectedNegative(response.StatusCode):
           case not HttpStatusCode.NotFound when auth != null:
             logger.LogWarning(Event.NegativeMiss(response.StatusCode),
               "Non-success requesting {UpstreamUri}: {StatusCode}", upstreamUri, response.StatusCode);
@@ -436,8 +442,9 @@ public partial class RemoteProxy(
 
       if (!response.IsSuccessStatusCode)
       {
-        logger.LogWarning(Event.NegativeMiss(response.StatusCode),
-          "Non-success revalidating {UpstreamUri}: {StatusCode}; serving stale", upstreamUri, response.StatusCode);
+        if (!IsExpectedNegative(response.StatusCode))
+          logger.LogWarning(Event.NegativeMiss(response.StatusCode),
+            "Non-success revalidating {UpstreamUri}: {StatusCode}; serving stale", upstreamUri, response.StatusCode);
         return new RevalidationResult(RevalidationOutcome.UpstreamError);
       }
 

@@ -37,6 +37,8 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
   private readonly UpstreamTestServer myUpstreamServer;
   private readonly CachingProxyConfig myConfig;
   private readonly FakeTimeProvider myTimeProvider;
+  // What the proxy logged at Warning or above, for a test that asserts something is - or is not - logged.
+  private readonly WarningCollector myWarnings = new();
   // Extra hosts spun up by individual tests (e.g. with a custom freshness profile), stopped on dispose.
   private readonly List<IHost> myExtraHosts = [];
 
@@ -194,6 +196,7 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
           .ConfigureOurServices()
           .ConfigureServices(services => services
             .AddSingleton(myConfig)
+            .AddSingleton<ILoggerProvider>(myWarnings)
             .Replace(ServiceDescriptor.Singleton<TimeProvider>(myTimeProvider)))
           .Configure((context, builder) => builder.ConfigureOurApp(context.Configuration));
       })
@@ -1862,6 +1865,34 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
         AssertCachedStatusHeader(message, HttpStatusCode.MethodNotAllowed);
         Assert.Null(message.Headers.CacheControl);
       });
+  }
+
+  [Fact]
+  public async Task Remote_Conflict_IsMaskedTo404_AndNotLogged()
+  {
+    // Artifactory answers a SNAPSHOT path asked of a release-only repository with a 409 ("conflict in the
+    // snapshot release handling policy"). That is an answer about the path, not the artifact or the
+    // upstream's health, so it is masked and cached like any other non-success - and, unlike the 500 that
+    // controls this test, it is not logged: a client fans a resolve out over every repository on its list,
+    // and those probes were the bulk of what the proxy warned about.
+    await AssertGetResponse("/real/409.jar", HttpStatusCode.NotFound,
+      (message, bytes) =>
+      {
+        AssertStatusHeader(message, CachingProxyStatus.NEGATIVE_MISS);
+        AssertCachedStatusHeader(message, HttpStatusCode.Conflict);
+      });
+
+    await AssertGetResponse("/real/409.jar", HttpStatusCode.NotFound,
+      (message, bytes) =>
+      {
+        AssertStatusHeader(message, CachingProxyStatus.NEGATIVE_HIT);
+        AssertCachedStatusHeader(message, HttpStatusCode.Conflict);
+      });
+
+    Assert.False(myWarnings.Logged(Event.NegativeMiss(HttpStatusCode.Conflict)));
+
+    await AssertGetResponse("/real/500.jar", HttpStatusCode.NotFound, (message, bytes) => {});
+    Assert.True(myWarnings.Logged(Event.NegativeMiss(HttpStatusCode.InternalServerError)));
   }
 
   [Fact]
