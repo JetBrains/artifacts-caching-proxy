@@ -643,10 +643,13 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     if (original.Length == 0 || !File.Exists(b) || new FileInfo(b).Length != original.Length)
       return false;
 
+    // b must show a's byte before the write and the flipped one after it: an unrelated file of random bytes shows
+    // the flipped value by chance one time in 256, but never both, since nothing wrote to it.
+    var before = File.ReadAllBytes(b)[0];
     WriteFirstByte(a, (byte)~original[0]);
     var seen = File.ReadAllBytes(b)[0];
     WriteFirstByte(a, original[0]);
-    return seen == (byte)~original[0];
+    return before == original[0] && seen == (byte)~original[0];
 
     static void WriteFirstByte(string path, byte value)
     {
