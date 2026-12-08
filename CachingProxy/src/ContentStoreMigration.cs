@@ -147,7 +147,7 @@ public sealed class ContentStoreMigration(
     try
     {
       Outcome outcome;
-      switch (store.Share(path, digest, length, aliasPath, ContentStore.ShareSource.Migration))
+      switch (store.Share(path, digest, length, aliasPath, lastAccess, ContentStore.ShareSource.Migration))
       {
         case ContentStore.ShareOutcome.Stored:
           // The cache file itself is now the store's copy; only the metadata is left to say so.

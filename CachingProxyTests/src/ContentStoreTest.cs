@@ -54,7 +54,7 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     Assert.False(store.IsEnabled);
     Assert.False(store.ShouldShare(1L << 30));
     Assert.Equal(ContentStore.ShareOutcome.Unshared,
-      store.Share(file, Sha256(File.ReadAllBytes(file)), 100, file + ".alias", ContentStore.ShareSource.Store));
+      store.Share(file, Sha256(File.ReadAllBytes(file)), 100, file + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
     Assert.False(Directory.Exists(store.Root) && Directory.EnumerateFileSystemEntries(store.Root).Any());
   }
 
@@ -79,13 +79,13 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var blob = ContentStore.GetBlobPath(config.LocalCachePath, digest);
 
     Assert.Equal(ContentStore.ShareOutcome.Stored,
-      store.Share(first, digest, 1000, first + ".alias", ContentStore.ShareSource.Store));
+      store.Share(first, digest, 1000, first + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
     Assert.True(AreLinked(first, blob));
     Assert.False(File.Exists(first + ".alias"));
 
     var alias = second + ".alias";
     Assert.Equal(ContentStore.ShareOutcome.Reused,
-      store.Share(second, digest, 1000, alias, ContentStore.ShareSource.Store));
+      store.Share(second, digest, 1000, alias, DateTime.UtcNow, ContentStore.ShareSource.Store));
     Assert.True(AreLinked(alias, blob));
     // The caller's own copy is untouched: renaming the alias over the cache file and deleting it is the caller's.
     Assert.False(AreLinked(second, blob));
@@ -103,7 +103,7 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     File.WriteAllBytes(blob, new byte[10]);
 
     var alias = file + ".alias";
-    Assert.Equal(ContentStore.ShareOutcome.Unshared, store.Share(file, digest, 1000, alias, ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Unshared, store.Share(file, digest, 1000, alias, DateTime.UtcNow, ContentStore.ShareSource.Store));
     Assert.False(File.Exists(alias));
     Assert.Equal(10, new FileInfo(blob).Length);
   }
@@ -116,10 +116,14 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
 
     // Two upstream URLs that serve the same bytes, so two cache keys for one body.
     await AssertBody(server, "/dedup/name with spaces.jar", "zzz.jar", CachingProxyStatus.MISS);
-    await AssertBody(server, "/dedup/name+with+plus.jar", "zzz.jar", CachingProxyStatus.MISS);
-
     var digest = Sha256("zzz.jar"u8.ToArray());
     var blob = ContentStore.GetBlobPath(config.LocalCachePath, digest);
+    // The copy has not been read in days; the URL stored next is being read right now.
+    File.SetLastAccessTimeUtc(blob, DateTime.UtcNow - TimeSpan.FromDays(6));
+    var beforeSecond = DateTime.UtcNow - TimeSpan.FromMinutes(1);
+    await AssertBody(server, "/dedup/name+with+plus.jar", "zzz.jar", CachingProxyStatus.MISS);
+    Assert.True(File.GetLastAccessTimeUtc(blob) > beforeSecond);
+
     var entries = CacheEntries(config);
     Assert.Equal(2, entries.Count);
     Assert.All(entries, entry =>
@@ -203,6 +207,54 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
   }
 
   [Fact]
+  public void Migration_Keeps_The_Newer_Last_Access_Of_Two_Twins()
+  {
+    var config = NewConfig();
+    var store = NewStore(config);
+    var body = RandomNumberGenerator.GetBytes(500);
+    var storedAt = DateTime.UtcNow - TimeSpan.FromDays(10);
+    var recent = StoreEntry(config, "recent", body, new CacheEntryMetadata(storedAt));
+    var idle = StoreEntry(config, "idle", body, new CacheEntryMetadata(storedAt));
+    var recentAccess = DateTime.UtcNow - TimeSpan.FromHours(1);
+    File.SetLastAccessTimeUtc(recent, recentAccess);
+    File.SetLastAccessTimeUtc(idle, DateTime.UtcNow - TimeSpan.FromDays(6.9));
+
+    var summary = NewMigration(config, store).MigrateAll(CancellationToken.None);
+
+    Assert.Equal(1, summary.Stored);
+    Assert.Equal(1, summary.Reused);
+    // Whichever twin the walk met first became the copy, the two names now share one last-access time, and it
+    // must be the recent one: the idle twin's would have cleanup evict a URL read an hour ago. Not asserted on
+    // macOS, where an indexer reading newly written files moves the time on its own.
+    if (!OperatingSystem.IsMacOS())
+    {
+      Assert.InRange(File.GetLastAccessTimeUtc(recent), recentAccess - TimeSpan.FromSeconds(1), recentAccess + TimeSpan.FromSeconds(1));
+      Assert.InRange(File.GetLastAccessTimeUtc(idle), recentAccess - TimeSpan.FromSeconds(1), recentAccess + TimeSpan.FromSeconds(1));
+    }
+    Assert.True(AreLinked(recent, idle));
+  }
+
+  [Fact]
+  public void A_Store_Copy_Is_Unreferenced_Once_Its_Last_Url_Is_Gone()
+  {
+    var config = NewConfig();
+    var store = NewStore(config);
+    var file = WriteFile(config, "body.bin", 1000);
+    var digest = Sha256(File.ReadAllBytes(file));
+    var blob = ContentStore.GetBlobPath(config.LocalCachePath, digest);
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(file, digest, 1000, file + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+
+    // Reads the platform's link count: statx on Linux, stat on macOS, GetFileInformationByHandle on Windows.
+    Assert.False(ContentStore.IsUnreferenced(blob));
+    File.Delete(file);
+    Assert.True(ContentStore.IsUnreferenced(blob));
+    // Only a copy named by its digest counts, so nothing else under the store can be mistaken for one.
+    var other = Path.Combine(store.Root, "not-a-digest");
+    File.WriteAllBytes(other, [1]);
+    Assert.False(ContentStore.IsUnreferenced(other));
+  }
+
+  [Fact]
   public void Migration_Skips_Files_That_Are_Not_Cache_Entries()
   {
     var config = NewConfig(minSizeBytes: 1);
@@ -233,8 +285,8 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var now = DateTime.UtcNow;
     var first = StoreEntry(config, "first", body, new CacheEntryMetadata(now, Sha256: digest));
     var second = StoreEntry(config, "second", body, new CacheEntryMetadata(now, Sha256: digest));
-    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(first, digest, 1000, first + ".alias", ContentStore.ShareSource.Store));
-    Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(second, digest, 1000, second + ".alias", ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(first, digest, 1000, first + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(second, digest, 1000, second + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
     File.Move(second + ".alias", second, overwrite: true);
     var metadataBytes = new FileInfo(CacheFileProvider.GetMetadataPath(first)).Length +
                         new FileInfo(CacheFileProvider.GetMetadataPath(second)).Length;
@@ -258,8 +310,8 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var expiring = StoreEntry(config, "expiring", body,
       new CacheEntryMetadata(now - TimeSpan.FromDays(5), Retention: RetentionPolicy.ThreeDays, Sha256: digest));
     var kept = StoreEntry(config, "kept", body, new CacheEntryMetadata(now - TimeSpan.FromDays(5), Sha256: digest));
-    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(expiring, digest, 1000, expiring + ".alias", ContentStore.ShareSource.Store));
-    Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(kept, digest, 1000, kept + ".alias", ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(expiring, digest, 1000, expiring + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(kept, digest, 1000, kept + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
     File.Move(kept + ".alias", kept, overwrite: true);
     // Written long ago, which is what lets retention look at the metadata at all; the names share it.
     File.SetLastWriteTimeUtc(kept, now - TimeSpan.FromDays(30));
@@ -273,6 +325,29 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var blob = ContentStore.GetBlobPath(config.LocalCachePath, digest);
     Assert.True(AreLinked(kept, blob));
     Assert.Equal(1000 + new FileInfo(CacheFileProvider.GetMetadataPath(kept)).Length, measured["local_cache_size_bytes"]);
+    Assert.Equal(0, measured["local_cache_dedup_saved_bytes"]);
+  }
+
+  [Fact]
+  public async Task A_Store_Copy_Goes_With_The_Retention_Of_Its_Last_Url()
+  {
+    var config = NewConfig(cleanupInterval: "* * * * *");
+    var store = NewStore(config);
+    var body = RandomNumberGenerator.GetBytes(1000);
+    var digest = Sha256(body);
+    var now = DateTime.UtcNow;
+    var expiring = StoreEntry(config, "expiring", body,
+      new CacheEntryMetadata(now - TimeSpan.FromDays(5), Retention: RetentionPolicy.ThreeDays, Sha256: digest));
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(expiring, digest, 1000, expiring + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    File.SetLastWriteTimeUtc(expiring, now - TimeSpan.FromDays(30));
+    var blob = ContentStore.GetBlobPath(config.LocalCachePath, digest);
+
+    // Read just now, so idleness alone would keep the copy for a whole CleanupPeriod after its URL is gone.
+    // It may take the pass after the URL's, depending on which of the two the walk visits first.
+    var measured = await MeasureAfterCleanupAsync(config, until: () =>
+      !File.Exists(blob) && !File.Exists(expiring) && !File.Exists(CacheFileProvider.GetMetadataPath(expiring)));
+
+    Assert.Equal(0, measured["local_cache_size_bytes"]);
     Assert.Equal(0, measured["local_cache_dedup_saved_bytes"]);
   }
 

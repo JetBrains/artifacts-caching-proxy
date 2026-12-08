@@ -153,12 +153,16 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
 
       // A store copy shares its inode, and so its last-access time, with every cache file linked to it: it
       // goes idle exactly when the last of them does, and the same pass removes them all. It has no metadata
-      // and no retention of its own - retention ends a URL's name, and bytes still linked elsewhere stay.
+      // and no retention of its own - retention ends a URL's name, and bytes still linked elsewhere stay. But
+      // once no cache file links to it, it goes whether idle or not: its last URL went by retention, a
+      // revalidation or a 404, so it was likely read just before, and idleness alone would keep its bytes for
+      // another CleanupPeriod. A Share racing this deletion either linked the copy first, and so still holds
+      // the bytes, or finds it gone and stores the body anew.
       // The times are read per path, not off the listing, which matters on NTFS: a listing there only
       // refreshes them for the name a file was last used through.
       if (filePath.StartsWith(storePrefix, StringComparison.Ordinal))
       {
-        if (fileInfo.LastAccessTimeUtc < cutoffUtc && TryDelete(fileInfo))
+        if ((fileInfo.LastAccessTimeUtc < cutoffUtc || ContentStore.IsUnreferenced(filePath)) && TryDelete(fileInfo))
           continue;
         if (LengthOf(fileInfo) is { } stored)
           storeBytes += stored;

@@ -13,13 +13,15 @@ namespace JetBrains.CachingProxy;
 /// those bytes is a hard link to it. One archive mirrored on two hosts, or one jar in a dozen Maven
 /// repositories, then costs its size once instead of once per URL.
 /// <para>Hard links rather than metadata pointing into the store, for three reasons. The hit path is untouched:
-/// it opens the URL's own file as before, with no extra lookup. The file system keeps the reference count: a
-/// body's bytes are freed when its last name goes, so cleanup can go on deleting names by idleness and nothing
-/// has to collect orphans. And an older build reading the same cache sees ordinary files.</para>
+/// it opens the URL's own file as before, with no extra lookup. The file system keeps the reference count, so
+/// cleanup goes on deleting names by idleness and retention, and a copy is unreferenced exactly when its link
+/// count is down to one - the store's own name - which cleanup checks for (see <see cref="IsUnreferenced"/>).
+/// And an older build reading the same cache sees ordinary files.</para>
 /// <para>Safe because nothing modifies a cache file in place: every write is a new file renamed over the old
 /// name, so a body changed under one URL can never show through another. What the names do share is the
 /// inode's timestamps. A shared last-access time keeps an idle URL's name alive while a twin is read, which
-/// costs a directory entry; a shared last-write time is the first stored copy's upstream Last-Modified,
+/// costs a directory entry, and a name newly linked to a copy must not inherit an older time than its own
+/// (see <see cref="Share"/>); a shared last-write time is the first stored copy's upstream Last-Modified,
 /// which is not what a HIT serves (that comes from the URL's own metadata), so it only matters to a rewritten
 /// body, and those are never shared.</para>
 /// </summary>
@@ -111,12 +113,19 @@ public sealed class ContentStore
   /// <item><see cref="ShareOutcome.Unshared"/>: nothing was linked, and <paramref name="file"/> is to be
   /// used as is.</item>
   /// </list>
+  /// <para>A reused copy's last-access time is the one all its names share, and a link does not move it, so
+  /// the alias would otherwise inherit whatever the copy had - possibly days older than
+  /// <paramref name="lastAccessUtc"/>, the alias's own, and enough for cleanup to evict a URL in use. The
+  /// shared time is raised to it instead, never lowered.</para>
   /// Synchronous on purpose: a link is a metadata operation of microseconds with no asynchronous form on any
   /// platform, so offloading it would only move the wait to another pool thread.
   /// </summary>
-  public ShareOutcome Share(string file, string sha256, long length, string aliasPath, ShareSource source)
+  public ShareOutcome Share(string file, string sha256, long length, string aliasPath, DateTime lastAccessUtc,
+    ShareSource source)
   {
     var outcome = TryShare(file, sha256, length, aliasPath);
+    if (outcome == ShareOutcome.Reused)
+      KeepLastAccess(aliasPath, lastAccessUtc);
     mySharesCounter.Add(1,
       new KeyValuePair<string, object?>("outcome", outcome switch
       {
@@ -201,6 +210,28 @@ public sealed class ContentStore
 
     return ShareOutcome.Unshared;
   }
+
+  private void KeepLastAccess(string aliasPath, DateTime lastAccessUtc)
+  {
+    try
+    {
+      if (File.GetLastAccessTimeUtc(aliasPath) < lastAccessUtc)
+        File.SetLastAccessTimeUtc(aliasPath, lastAccessUtc);
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+    {
+      myLogger.LogDebug(e, "Could not carry the last-access time over to {Path}", aliasPath);
+    }
+  }
+
+  /// <summary>
+  /// Whether <paramref name="path"/>, a file under the store, is a copy no cache file links to any more: named
+  /// by a digest, and down to that one name. Its last URL was removed by retention, a revalidation or a 404
+  /// rather than by idleness, so it was likely read recently and would otherwise hold its bytes for a whole
+  /// CleanupPeriod. False where the link count cannot be read, which leaves the copy to idleness alone.
+  /// </summary>
+  public static bool IsUnreferenced(string path) =>
+    IsDigest(Path.GetFileName(path)) && HardLink.GetLinkCount(path) == 1;
 
   // The first failure is a warning, since it may mean the volume stopped supporting links; the rest are debug,
   // so a link-count limit hit by one popular body cannot flood the log.
