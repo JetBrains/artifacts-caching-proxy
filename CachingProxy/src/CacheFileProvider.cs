@@ -24,6 +24,8 @@ namespace JetBrains.CachingProxy;
 /// the upstream's validators; <see cref="ETag"/> and <see cref="LastModified"/> then serve revalidation only.</param>
 /// <param name="Retention">Cleanup also deletes the file this long after <see cref="StoredAtUtc"/>, idle or
 /// not; null leaves it to the global CleanupPeriod alone.</param>
+/// <param name="Sha256">Lowercase hex SHA-256 of the stored bytes, recorded only when the cache file is a hard
+/// link to the <see cref="ContentStore"/> copy of that digest. Null for a body stored unshared.</param>
 public sealed record CacheEntryMetadata(
   DateTime StoredAtUtc,
   string? ContentType = null,
@@ -31,12 +33,14 @@ public sealed record CacheEntryMetadata(
   DateTimeOffset? LastModified = null,
   string? Digest = null,
   string? RewrittenETag = null,
-  RetentionPolicy? Retention = null)
+  RetentionPolicy? Retention = null,
+  string? Sha256 = null)
 {
   // Our own fields, so they get names no HTTP header has.
   private const string StoredAtField = "StoredAt";
   private const string RewrittenETagField = "RewrittenETag";
   private const string RetentionField = "Retention";
+  private const string Sha256Field = "Sha256";
 
   /// <summary>The metadata to record for a body just fetched from the upstream.</summary>
   public static CacheEntryMetadata FromResponse(DateTime storedAtUtc, HttpResponseMessage response, RetentionPolicy? retention = null) => new(
@@ -59,6 +63,7 @@ public sealed record CacheEntryMetadata(
     Append(text, CachedResponse.DockerContentDigestHeader, Digest);
     Append(text, RewrittenETagField, RewrittenETag);
     Append(text, RetentionField, Retention?.Name);
+    Append(text, Sha256Field, Sha256);
     return text.ToString();
   }
 
@@ -79,7 +84,7 @@ public sealed record CacheEntryMetadata(
   public static CacheEntryMetadata? TryParse(string text)
   {
     DateTime? storedAt = null;
-    string? contentType = null, etag = null, digest = null, rewrittenETag = null;
+    string? contentType = null, etag = null, digest = null, rewrittenETag = null, sha256 = null;
     DateTimeOffset? lastModified = null;
     RetentionPolicy? retention = null;
 
@@ -105,9 +110,11 @@ public sealed record CacheEntryMetadata(
       else if (Is(name, RewrittenETagField)) rewrittenETag = value;
       // An unknown value reads as none, i.e. the global CleanupPeriod.
       else if (Is(name, RetentionField)) retention = RetentionPolicy.TryParse(value, out var policy) ? policy : null;
+      // Anything but a well-formed digest reads as unshared, which at worst costs one more migration hash.
+      else if (Is(name, Sha256Field)) sha256 = ContentStore.IsDigest(value) ? value : null;
     }
 
-    return storedAt is { } when ? new CacheEntryMetadata(when, contentType, etag, lastModified, digest, rewrittenETag, retention) : null;
+    return storedAt is { } when ? new CacheEntryMetadata(when, contentType, etag, lastModified, digest, rewrittenETag, retention, sha256) : null;
   }
 
   private static bool Is(string name, string field) => name.Equals(field, StringComparison.OrdinalIgnoreCase);

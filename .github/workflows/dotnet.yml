@@ -23,3 +23,23 @@ jobs:
       run: dotnet build --no-restore
     - name: Test
       run: dotnet test --no-build --verbosity normal
+
+  # Content store deduplication relies on hard links, the one OS-specific mechanism in the cache: link(2)
+  # on Linux and macOS, CreateHardLinkW on Windows. Its tests run on each, on the runner's real volume; the
+  # rest of the suite runs on Linux above.
+  content-store:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, macos-latest ]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - uses: actions/checkout@v5
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v5
+      with:
+        global-json-file: global.json
+    - name: Test
+      run: dotnet test --filter "FullyQualifiedName~JetBrains.CachingProxy.Tests.ContentStoreTest" --verbosity normal

@@ -35,3 +35,20 @@ placeholder, and is gated like any credentialed prefix. It serves whatever that 
 head, so keep the head as narrow as the credential's intended reach (`github.com/JetBrains/{repo}`, not
 `github.com/{owner}/{repo}`). A request that resolves into another entry's scope is a 400. A template takes no
 `DefaultNamespace` and no profile that rewrites URLs.
+## Content store (disk mode)
+
+In disk mode, a body reached under several URLs is stored once. One archive mirrored on two hosts, or one jar in a
+dozen Maven repositories, keeps a single copy at `cas/<aa>/<bb>/<sha256>` under `LocalCachePath`, and each URL's
+cache file is a hard link to it. A cache hit reads the URL's own file, as without the store.
+
+| Setting | Default | |
+|---|---|---|
+| `ContentStore:Enabled` | `true` | Also needs a volume that can hard-link; a startup probe turns the store off otherwise. |
+| `ContentStore:MinSizeBytes` | `65536` | Smaller bodies stay unshared. `0` shares every non-empty body. |
+| `ContentStore:MigrateExisting` | `true` | Once per start, hash and share bodies stored before the store. |
+| `ContentStore:MigrationDelay` | `00:10:00` | Wait before migrating, so a rolling deploy finishes first. |
+| `ContentStore:MigrationBytesPerSecond` | `67108864` | Read budget of the migration; `0` is unlimited. |
+
+Metrics: `local_cache_dedup_enabled`, `local_cache_dedup_saved_bytes` (measured by cleanup),
+`local_cache_dedup_shares_total{outcome,source}`, `local_cache_dedup_reused_bytes_total` and
+`local_cache_dedup_migration_hashed_bytes_total`. With the store on, `local_cache_size_bytes` counts a shared body once.

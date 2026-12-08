@@ -203,6 +203,8 @@ public static class Program
       // Disk-only services: CacheFileProvider validates/creates LocalCachePath in its constructor, so
       // it must not be registered in S3 mode.
       services
+        .AddSingleton<ContentStore>()
+        .AddHostedService<ContentStoreMigration>()
         .AddHostedService<CleanupService>()
         .AddHealthChecks()
         .AddCheck<CachingProxy.HealthCheck>(nameof(CachingProxy));
