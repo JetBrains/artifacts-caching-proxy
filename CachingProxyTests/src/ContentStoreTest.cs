@@ -300,6 +300,33 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
   }
 
   [Fact]
+  public async Task Cleanup_Counts_Links_Whatever_Their_Metadata_Says()
+  {
+    var config = NewConfig(cleanupInterval: "* * * * *");
+    var store = NewStore(config);
+    var body = RandomNumberGenerator.GetBytes(1000);
+    var digest = Sha256(body);
+    // Linked, but with metadata that does not record the digest yet: what a walk sees of the bodies a migration
+    // shares while it runs, which writes the digest only after the link. The savings must not wait for it.
+    var entries = new[] { "first", "second", "third" }
+      .Select(key => StoreEntry(config, key, body, new CacheEntryMetadata(DateTime.UtcNow)))
+      .ToArray();
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(entries[0], digest, 1000, entries[0] + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    foreach (var entry in entries.Skip(1))
+    {
+      Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(entry, digest, 1000, entry + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+      File.Move(entry + ".alias", entry, overwrite: true);
+    }
+    var metadataBytes = entries.Sum(static e => new FileInfo(CacheFileProvider.GetMetadataPath(e)).Length);
+
+    var measured = await MeasureAfterCleanupAsync(config);
+
+    // Three URLs on one body: two bodies saved, one held.
+    Assert.Equal(1000 + metadataBytes, measured["local_cache_size_bytes"]);
+    Assert.Equal(2000, measured["local_cache_dedup_saved_bytes"]);
+  }
+
+  [Fact]
   public async Task A_Store_Copy_Outlives_The_Retention_Of_One_Of_Its_Urls()
   {
     var config = NewConfig(cleanupInterval: "* * * * *");
