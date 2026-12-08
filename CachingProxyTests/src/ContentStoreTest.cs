@@ -369,14 +369,49 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     File.SetLastWriteTimeUtc(expiring, now - TimeSpan.FromDays(30));
     var blob = ContentStore.GetBlobPath(config.LocalCachePath, digest);
 
-    // Read just now, so idleness alone would keep the copy for a whole CleanupPeriod after its URL is gone.
-    // It may take the pass after the URL's, depending on which of the two the walk visits first.
-    var measured = await MeasureAfterCleanupAsync(config, until: () =>
-      !File.Exists(blob) && !File.Exists(expiring) && !File.Exists(CacheFileProvider.GetMetadataPath(expiring)));
+    // Read just now, so idleness alone would keep the copy for a whole CleanupPeriod after its URL is gone. The
+    // copies are walked after the cache files, so the run that removes the URL removes the copy too, and what it
+    // reports is what is left: at most the orphaned metadata, which goes on the run after its entry.
+    var measured = await MeasureAfterCleanupAsync(config);
 
-    Assert.Equal(0, measured["local_cache_size_bytes"]);
+    Assert.False(File.Exists(expiring));
+    Assert.False(File.Exists(blob));
+    Assert.Equal(LengthIfAny(CacheFileProvider.GetMetadataPath(expiring)), measured["local_cache_size_bytes"]);
     Assert.Equal(0, measured["local_cache_dedup_saved_bytes"]);
   }
+
+  [Fact]
+  public async Task A_Url_Removed_By_Retention_Is_Not_Counted_As_Saved_In_The_Same_Run()
+  {
+    var config = NewConfig(cleanupInterval: "* * * * *");
+    var store = NewStore(config);
+    var body = RandomNumberGenerator.GetBytes(1000);
+    var digest = Sha256(body);
+    var now = DateTime.UtcNow;
+    var expiring = StoreEntry(config, "expiring", body,
+      new CacheEntryMetadata(now - TimeSpan.FromDays(5), Retention: RetentionPolicy.ThreeDays, Sha256: digest));
+    var kept = new[] { "kept-1", "kept-2" }
+      .Select(key => StoreEntry(config, key, body, new CacheEntryMetadata(now - TimeSpan.FromDays(5), Sha256: digest)))
+      .ToArray();
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(expiring, digest, 1000, expiring + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    foreach (var entry in kept)
+    {
+      Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(entry, digest, 1000, entry + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+      File.Move(entry + ".alias", entry, overwrite: true);
+    }
+    File.SetLastWriteTimeUtc(expiring, now - TimeSpan.FromDays(30));
+
+    // One run, whichever order it meets the copy and the expiring URL in: the copy's count is read after the URL
+    // is gone, so it names the two URLs that stay and saves one body, not two.
+    var measured = await MeasureAfterCleanupAsync(config);
+
+    Assert.False(File.Exists(expiring));
+    var keptMetadata = kept.Sum(static e => new FileInfo(CacheFileProvider.GetMetadataPath(e)).Length);
+    Assert.Equal(1000 + keptMetadata + LengthIfAny(CacheFileProvider.GetMetadataPath(expiring)), measured["local_cache_size_bytes"]);
+    Assert.Equal(1000, measured["local_cache_dedup_saved_bytes"]);
+  }
+
+  private static long LengthIfAny(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
 
   // The instruments the store and the migration declare, as the README documents them for Prometheus.
   private static readonly (string Instrument, string? Unit, string Exposed)[] ourDedupInstruments =
