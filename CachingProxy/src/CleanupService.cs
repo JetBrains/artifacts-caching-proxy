@@ -64,7 +64,7 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
         "files", "Files held by the local cache as of the last cleanup run");
 
       // What the cache would hold without the content store, less what it does. A store copy all of whose
-      // URLs are gone counts against it until cleanup sweeps the copy, so a small negative value is possible.
+      // URLs are gone and that cleanup failed to delete counts against it, so a small negative value is possible.
       metrics.Meter.CreateObservableGauge("local_cache_dedup_saved_bytes",
         () => config.ContentStore.Enabled ? ObserveMeasured(Volatile.Read(ref myDedupSavedBytes), allowNegative: true) : [],
         "bytes", "Bytes the content store saves, as of the last cleanup run");
@@ -121,12 +121,13 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
     long deletedBytes = 0;
     var keptCount = 0;
     long keptBytes = 0;
-    // Content store copies (cas/), and the bytes of cache files that are links to one of them - counted once,
-    // as the copy, instead of once per name.
+    // What the content store saves, read off each copy in cas/: a copy with N names holds one body for the N - 1
+    // cache files linked to it, which would otherwise take N - 1 bodies, so it saves N - 2 of them. Counted from
+    // the copy alone, it does not depend on the order the walk meets a copy and its URLs - which it would if the
+    // cache files were credited as they are walked: a migration links bodies the walk has already passed, and
+    // their copies would count against the savings until the next run.
     var storePrefix = ContentStore.GetRootPrefix(localCachePath);
-    var sharedFloor = Math.Max(1, config.ContentStore.MinSizeBytes);
-    long storeBytes = 0;
-    long linkedBytes = 0;
+    long savedBytes = 0;
     foreach (var filePath in Directory.EnumerateFiles(localCachePath, "*", SearchOption.AllDirectories))
     {
       cancellationToken.ThrowIfCancellationRequested();
@@ -162,10 +163,12 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
       // refreshes them for the name a file was last used through.
       if (filePath.StartsWith(storePrefix, StringComparison.Ordinal))
       {
-        if ((fileInfo.LastAccessTimeUtc < cutoffUtc || ContentStore.IsUnreferenced(filePath)) && TryDelete(fileInfo))
+        var names = ContentStore.GetLinkCount(filePath);
+        if ((fileInfo.LastAccessTimeUtc < cutoffUtc || names == 1) && TryDelete(fileInfo))
           continue;
-        if (LengthOf(fileInfo) is { } stored)
-          storeBytes += stored;
+        // Where the count cannot be read the copy is taken to serve one URL, saving nothing and costing nothing.
+        if (names is { } n && LengthOf(fileInfo) is { } stored)
+          savedBytes += ((long)n - 2) * stored;
         continue;
       }
 
@@ -175,9 +178,7 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
       if ((fileInfo.LastAccessTimeUtc < cutoffUtc || IsPastRetention(fileInfo, Metadata)) && TryDelete(fileInfo))
         continue;
 
-      if (CountKept(fileInfo) is { } kept && kept >= sharedFloor &&
-          Metadata() is { Sha256: { } sha256 } && File.Exists(ContentStore.GetBlobPath(localCachePath, sha256)))
-        linkedBytes += kept;
+      CountKept(fileInfo);
       continue;
 
       CacheEntryMetadata? Metadata()
@@ -197,9 +198,11 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
     myFilesDeletedCounter.Add(deletedCount);
     myBytesDeletedCounter.Add(deletedBytes);
     myRunDurationHistogram.Record(durationSeconds);
-    Volatile.Write(ref myCacheBytes, keptBytes - linkedBytes + storeBytes);
+    // Every cache file counted at its full length, which counts each shared body once per URL; the store's copies
+    // were not counted, so taking off the N - 2 extra bodies per copy leaves each shared body counted once.
+    Volatile.Write(ref myCacheBytes, keptBytes - savedBytes);
     Volatile.Write(ref myCacheFiles, keptCount);
-    Volatile.Write(ref myDedupSavedBytes, linkedBytes - storeBytes);
+    Volatile.Write(ref myDedupSavedBytes, savedBytes);
 
     if (deletedCount > 0)
     {

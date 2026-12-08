@@ -230,8 +230,14 @@ public sealed class ContentStore
   /// rather than by idleness, so it was likely read recently and would otherwise hold its bytes for a whole
   /// CleanupPeriod. False where the link count cannot be read, which leaves the copy to idleness alone.
   /// </summary>
-  public static bool IsUnreferenced(string path) =>
-    IsDigest(Path.GetFileName(path)) && HardLink.GetLinkCount(path) == 1;
+  public static bool IsUnreferenced(string path) => GetLinkCount(path) == 1;
+
+  /// <summary>
+  /// How many names <paramref name="path"/>, a copy under the store, has: its own under the digest, and one per
+  /// cache file linked to it. Null for a file that is not named by a digest, or where the count cannot be read.
+  /// </summary>
+  public static uint? GetLinkCount(string path) =>
+    IsDigest(Path.GetFileName(path)) ? HardLink.GetLinkCount(path) : null;
 
   // The first failure is a warning, since it may mean the volume stopped supporting links; the rest are debug,
   // so a link-count limit hit by one popular body cannot flood the log.
