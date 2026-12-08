@@ -7,6 +7,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Mime;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
@@ -23,6 +24,7 @@ public class CachingProxy
   private readonly ILogger<CachingProxy> myLogger;
   private readonly RemoteProxy myRemoteProxy;
   private readonly ResponseCache myResponseCache;
+  private readonly ContentStore myContentStore;
   private readonly TimeProvider myTimeProvider;
   private readonly string myLocalCachePath;
   private readonly TimeSpan myIdleReadTimeout;
@@ -35,6 +37,7 @@ public class CachingProxy
     CachingProxyConfig config,
     RemoteProxy remoteProxy,
     ResponseCache responseCache,
+    ContentStore contentStore,
     TimeProvider timeProvider)
   {
     myLocalCachePath = config.LocalCachePath;
@@ -52,6 +55,7 @@ public class CachingProxy
     myLogger = logger;
     myRemoteProxy = remoteProxy;
     myResponseCache = responseCache;
+    myContentStore = contentStore;
     myTimeProvider = timeProvider;
     myIdleReadTimeout = config.IdleReadTimeoutSec > 0
       ? TimeSpan.FromSeconds(config.IdleReadTimeoutSec)
@@ -117,12 +121,12 @@ public class CachingProxy
       // A non-null response is a GET MISS body for us to stream and persist; otherwise it is handled.
       if (response == null) return;
 
-      var storedPath = await DownloadToDiskAsync(context, response, upstreamUri, variant, CachingProxyStatus.MISS);
-      if (storedPath == null) return;
+      var stored = await DownloadToDiskAsync(context, response, upstreamUri, variant, CachingProxyStatus.MISS);
+      if (stored == null) return;
 
       // Unconditional, unlike the freshness stamp this replaced: a stored copy needs its head back
       // whether or not its rule sets a window, and it is the same single write either way.
-      await WriteMetadataAsync(storedPath, CacheEntryMetadata.FromResponse(UtcNow, response, remoteServer.Retention));
+      await WriteMetadataAsync(stored.Path, CacheEntryMetadata.FromResponse(UtcNow, response, remoteServer.Retention) with { Sha256 = stored.Sha256 });
     }
     catch (OperationCanceledException)
     {
@@ -214,29 +218,32 @@ public class CachingProxy
           // transfer that relays them, like a MISS's.
           await myRemoteProxy.SetStatusAsync(context, CachingProxyStatus.REVALIDATED, new CachedResponse(response), rule, countContentBytes: false);
 
-          var newPath = await DownloadToDiskAsync(context, response, upstreamUri, variant, CachingProxyStatus.REVALIDATED);
-          if (newPath == null) return;
+          var stored = await DownloadToDiskAsync(context, response, upstreamUri, variant, CachingProxyStatus.REVALIDATED);
+          if (stored == null) return;
 
           // The new representation may use a different encoding (hence a different path) than the
           // stale variant we matched; remove the now-orphaned old variant and its metadata.
-          if (!string.Equals(newPath, cachedFile.FullName, StringComparison.Ordinal))
+          if (!string.Equals(stored.Path, cachedFile.FullName, StringComparison.Ordinal))
           {
             CatchSilently(() => { if (cachedFile.Exists) cachedFile.Delete(); });
             DeleteMetadata(cachedFile.FullName);
           }
 
-          await WriteMetadataAsync(newPath, CacheEntryMetadata.FromResponse(UtcNow, response, remoteServer.Retention));
+          await WriteMetadataAsync(stored.Path, CacheEntryMetadata.FromResponse(UtcNow, response, remoteServer.Retention) with { Sha256 = stored.Sha256 });
         }
         return;
     }
   }
 
+  // Where a body was stored, and the digest it is shared under in the content store (null if unshared).
+  private sealed record StoredBody(string Path, string? Sha256);
+
   // Streams the upstream body to the client while persisting it to the local cache via an atomic
-  // temp-file + move, validating Content-Length. Returns the final cache file path, or null when the
-  // download was aborted (content-length mismatch, a stalled upstream, or cancellation). Leaves no
-  // orphaned temp file. Reports the bytes it relayed to the client under the given status, which is the
-  // status the head for this body was written with.
-  private async Task<string?> DownloadToDiskAsync(HttpContext context, HttpResponseMessage response, Uri upstreamUri,
+  // temp-file + move, validating Content-Length. Returns the final cache file path and, when the body is
+  // shared through the content store, its digest - or null when the download was aborted (content-length
+  // mismatch, a stalled upstream, or cancellation). Leaves no orphaned temp file. Reports the bytes it
+  // relayed to the client under the given status, which is the status the head for this body was written with.
+  private async Task<StoredBody?> DownloadToDiskAsync(HttpContext context, HttpResponseMessage response, Uri upstreamUri,
     string? variant, CachingProxyStatus status)
   {
     var contentEncoding = response.Content.Headers.ContentEncoding.FirstOrDefault();
@@ -245,6 +252,17 @@ public class CachingProxy
 
     var cachedFile = Path.Combine(myLocalCachePath, upstreamUri.GetFutureCacheFileLocation(contentEncoding, variant));
     var tempFile = cachedFile + ".tmp." + Guid.NewGuid();
+    // Only ever created when the body turns out to be in the content store already: a second name for that
+    // copy, renamed over the cache file in place of the temp file.
+    string? aliasFile = null;
+
+    // Hashed while it streams, so sharing costs no second read. A rewritten body is left out: it is served
+    // under the file's own write time (see ServeFileAsync), which a shared inode would not keep. So is a body
+    // the upstream declares too small to share; one of unknown length is hashed in case it turns out not to be.
+    using var hash = myContentStore.IsEnabled && response.Content is not RewrittenContent &&
+                     (contentLength is not { } declared || myContentStore.ShouldShare(declared))
+      ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+      : null;
 
     var parent = Directory.GetParent(cachedFile);
     Directory.CreateDirectory(parent!.FullName);
@@ -255,7 +273,7 @@ public class CachingProxy
       await using (var stream = new FileStream(tempFile, FileMode.CreateNew, FileAccess.Write, FileShare.None, BUFFER_SIZE, FileOptions.Asynchronous))
       {
         await using (var sourceStream = await response.Content.ReadAsStreamAsync(context.RequestAborted))
-          writtenLength = await CopyToTwoStreamsAsync(sourceStream, context.Response.Body, stream, context.RequestAborted);
+          writtenLength = await CopyToTwoStreamsAsync(sourceStream, context.Response.Body, stream, hash, context.RequestAborted);
       }
 
       // Counted while copying rather than stat'ed off the finished file: the copy knows the number
@@ -272,6 +290,28 @@ public class CachingProxy
       if (contentLastModified.HasValue && response.Content is not RewrittenContent)
         File.SetLastWriteTimeUtc(tempFile, contentLastModified.Value.UtcDateTime);
 
+      // Synchronous like the move below: links and renames have no asynchronous form, and both are
+      // microseconds of metadata work after a body that took the whole upstream transfer to arrive.
+      string? sha256 = null;
+      var source = tempFile;
+      if (hash != null && myContentStore.ShouldShare(writtenLength))
+      {
+        var digest = Convert.ToHexStringLower(hash.GetHashAndReset());
+        aliasFile = cachedFile + ".tmp." + Guid.NewGuid();
+        // Just served, so the URL counts as read now, whatever its copy's last-access time was.
+        switch (myContentStore.Share(tempFile, digest, writtenLength, aliasFile, UtcNow, ContentStore.ShareSource.Store))
+        {
+          case ContentStore.ShareOutcome.Stored:
+            sha256 = digest;
+            break;
+          case ContentStore.ShareOutcome.Reused:
+            // Our own copy is left for the finally below to delete.
+            sha256 = digest;
+            source = aliasFile;
+            break;
+        }
+      }
+
       // A concurrent request for the same artifact downloads to its own temp file and then moves it onto
       // this same destination. On Windows that collides: the replace cannot delete a destination another
       // handle still holds open, whether that handle is the other mover or a reader already serving it.
@@ -280,7 +320,7 @@ public class CachingProxy
       // has by now streamed to the client in full, turning cache bookkeeping into a client-visible error.
       try
       {
-        File.Move(tempFile, cachedFile, true);
+        File.Move(source, cachedFile, true);
       }
       catch (Exception e) when (e is IOException or UnauthorizedAccessException)
       {
@@ -290,6 +330,8 @@ public class CachingProxy
 
         myLogger.Log(LogLevel.Debug, Event.ConcurrentCacheStore, e,
           "Another request stored {RequestPath} first, keeping its copy", context.Request.Path);
+        // The copy kept is the winner's, which may or may not be the shared one.
+        sha256 = null;
       }
 
       // The copy wrote the same bytes to the client and to the cache, so this is what the request served -
@@ -299,7 +341,7 @@ public class CachingProxy
 
       // Normalized so callers can compare it against a FileInfo.FullName (see the encoding-changed
       // cleanup in RevalidateAndServeAsync) without a raw-vs-normalized path-string mismatch.
-      return Path.GetFullPath(cachedFile);
+      return new StoredBody(Path.GetFullPath(cachedFile), sha256);
     }
     catch (IncompleteUpstreamBodyException e)
     {
@@ -321,6 +363,8 @@ public class CachingProxy
       {
         if (File.Exists(tempFile))
           File.Delete(tempFile);
+        if (aliasFile != null && File.Exists(aliasFile))
+          File.Delete(aliasFile);
       });
     }
   }
@@ -416,7 +460,8 @@ public class CachingProxy
   // departing client raises and from an IOException its own disk writes raise. The writes stay on the
   // caller's token: a client too slow to drain is Kestrel's to time out (MinResponseDataRate), and counting
   // that as an upstream stall would blame the wrong side.
-  private async Task<long> CopyToTwoStreamsAsync(Stream source, Stream dest1, FileStream dest2, CancellationToken cancellationToken)
+  private async Task<long> CopyToTwoStreamsAsync(Stream source, Stream dest1, FileStream dest2, IncrementalHash? hash,
+    CancellationToken cancellationToken)
   {
     using var buffer = MemoryPool<byte>.Shared.Rent(BUFFER_SIZE);
     var memory = buffer.Memory;
@@ -453,6 +498,7 @@ public class CachingProxy
 
       await dest1.WriteAsync(memory[..length], cancellationToken).ConfigureAwait(false);
       await dest2.WriteAsync(memory[..length], cancellationToken).ConfigureAwait(false);
+      hash?.AppendData(memory.Span[..length]);
       total += length;
     }
 

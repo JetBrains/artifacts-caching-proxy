@@ -40,7 +40,8 @@ public class CacheDiskMetricsTest(ITestOutputHelper output) : IAsyncLifetime
     ("local_cache_disk_total_bytes", "bytes"),
     ("local_cache_disk_minimum_free_bytes", "bytes"),
     ("local_cache_size_bytes", "bytes"),
-    ("local_cache_files", "files")
+    ("local_cache_files", "files"),
+    ("local_cache_dedup_saved_bytes", "bytes")
   ];
 
   private readonly List<IHost> myHosts = [];

@@ -32,8 +32,13 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
   // Measured from the enumeration below instead of a walk of its own, so it costs nothing and cannot
   // disagree with what cleanup saw. That ties its freshness to CleanupInterval - hourly in production -
   // which suits a number that only moves at cache scale.
+  //
+  // With the content store on, the bytes are what is physically held: a body linked under several URLs, and
+  // under its digest in cas/, counts once. The files are cache entries and their metadata, without the
+  // store's own names.
   private long myCacheBytes = -1;
   private long myCacheFiles = -1;
+  private long myDedupSavedBytes = long.MinValue;
 
   protected override async Task ExecuteAsync(CancellationToken stoppingToken)
   {
@@ -57,6 +62,12 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
       metrics.Meter.CreateObservableGauge("local_cache_files",
         () => ObserveMeasured(Volatile.Read(ref myCacheFiles)),
         "files", "Files held by the local cache as of the last cleanup run");
+
+      // What the cache would hold without the content store, less what it does. A store copy all of whose
+      // URLs are gone counts against it until cleanup sweeps the copy, so a small negative value is possible.
+      metrics.Meter.CreateObservableGauge("local_cache_dedup_saved_bytes",
+        () => config.ContentStore.Enabled ? ObserveMeasured(Volatile.Read(ref myDedupSavedBytes), allowNegative: true) : [],
+        "bytes", "Bytes the content store saves, as of the last cleanup run");
 
       while (!stoppingToken.IsCancellationRequested)
       {
@@ -84,9 +95,9 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
   /// the first run: an empty cache is a real value that a fresh node genuinely reports, so a
   /// not-yet-measured one must not be able to forge it.
   /// </summary>
-  private static IEnumerable<Measurement<long>> ObserveMeasured(long value)
+  private static IEnumerable<Measurement<long>> ObserveMeasured(long value, bool allowNegative = false)
   {
-    if (value >= 0)
+    if (value >= 0 || allowNegative && value != long.MinValue)
       yield return new Measurement<long>(value);
   }
 
@@ -110,6 +121,12 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
     long deletedBytes = 0;
     var keptCount = 0;
     long keptBytes = 0;
+    // Content store copies (cas/), and the bytes of cache files that are links to one of them - counted once,
+    // as the copy, instead of once per name.
+    var storePrefix = ContentStore.GetRootPrefix(localCachePath);
+    var sharedFloor = Math.Max(1, config.ContentStore.MinSizeBytes);
+    long storeBytes = 0;
+    long linkedBytes = 0;
     foreach (var filePath in Directory.EnumerateFiles(localCachePath, "*", SearchOption.AllDirectories))
     {
       cancellationToken.ThrowIfCancellationRequested();
@@ -134,10 +151,44 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
         continue;
       }
 
-      if ((fileInfo.LastAccessTimeUtc < cutoffUtc || IsPastRetention(fileInfo)) && TryDelete(fileInfo))
+      // A store copy shares its inode, and so its last-access time, with every cache file linked to it: it
+      // goes idle exactly when the last of them does, and the same pass removes them all. It has no metadata
+      // and no retention of its own - retention ends a URL's name, and bytes still linked elsewhere stay. But
+      // once no cache file links to it, it goes whether idle or not: its last URL went by retention, a
+      // revalidation or a 404, so it was likely read just before, and idleness alone would keep its bytes for
+      // another CleanupPeriod. A Share racing this deletion either linked the copy first, and so still holds
+      // the bytes, or finds it gone and stores the body anew.
+      // The times are read per path, not off the listing, which matters on NTFS: a listing there only
+      // refreshes them for the name a file was last used through.
+      if (filePath.StartsWith(storePrefix, StringComparison.Ordinal))
+      {
+        if ((fileInfo.LastAccessTimeUtc < cutoffUtc || ContentStore.IsUnreferenced(filePath)) && TryDelete(fileInfo))
+          continue;
+        if (LengthOf(fileInfo) is { } stored)
+          storeBytes += stored;
+        continue;
+      }
+
+      CacheEntryMetadata? metadata = null;
+      var metadataRead = false;
+
+      if ((fileInfo.LastAccessTimeUtc < cutoffUtc || IsPastRetention(fileInfo, Metadata)) && TryDelete(fileInfo))
         continue;
 
-      CountKept(fileInfo);
+      if (CountKept(fileInfo) is { } kept && kept >= sharedFloor &&
+          Metadata() is { Sha256: { } sha256 } && File.Exists(ContentStore.GetBlobPath(localCachePath, sha256)))
+        linkedBytes += kept;
+      continue;
+
+      CacheEntryMetadata? Metadata()
+      {
+        if (!metadataRead)
+        {
+          metadata = ReadMetadata(filePath);
+          metadataRead = true;
+        }
+        return metadata;
+      }
     }
 
     var durationSeconds = stopwatch.Elapsed.TotalSeconds;
@@ -146,8 +197,9 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
     myFilesDeletedCounter.Add(deletedCount);
     myBytesDeletedCounter.Add(deletedBytes);
     myRunDurationHistogram.Record(durationSeconds);
-    Volatile.Write(ref myCacheBytes, keptBytes);
+    Volatile.Write(ref myCacheBytes, keptBytes - linkedBytes + storeBytes);
     Volatile.Write(ref myCacheFiles, keptCount);
+    Volatile.Write(ref myDedupSavedBytes, linkedBytes - storeBytes);
 
     if (deletedCount > 0)
     {
@@ -169,9 +221,9 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
 
     // Counted from when the file was stored or last revalidated, as S3 lifecycle counts from the object's
     // last write, so a busy file still goes. Only shortens: an idle file goes after CleanupPeriod regardless.
-    bool IsPastRetention(FileInfo file) =>
+    bool IsPastRetention(FileInfo file, Func<CacheEntryMetadata?> readMetadata) =>
       file.LastWriteTimeUtc < retentionFloorUtc &&
-      ReadMetadata(file.FullName) is { Retention: { } retention } metadata &&
+      readMetadata() is { Retention: { } retention } metadata &&
       metadata.StoredAtUtc < (nowUtc - retention.Period).UtcDateTime;
 
     bool TryDelete(FileInfo file)
@@ -196,23 +248,31 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
       }
     }
 
-    // A file that failed to delete is still on disk, so it counts as kept. Length can throw where the time
-    // fields only return a sentinel; a file racing us out of existence is normal, so treat it as gone.
-    void CountKept(FileInfo file)
+    // A file that failed to delete is still on disk, so it counts as kept. Returns the length counted, or
+    // null for a file that raced us out of existence.
+    long? CountKept(FileInfo file)
     {
-      long size;
+      if (LengthOf(file) is not { } size)
+        return null;
+
+      keptCount++;
+      keptBytes += size;
+      return size;
+    }
+
+    // Length can throw where the time fields only return a sentinel; a file racing us out of existence is
+    // normal, so treat it as gone.
+    long? LengthOf(FileInfo file)
+    {
       try
       {
-        size = file.Length;
+        return file.Length;
       }
       catch (Exception ex)
       {
         logger.LogDebug(ex, "Failed to read length of {Path}", file.FullName);
-        return;
+        return null;
       }
-
-      keptCount++;
-      keptBytes += size;
     }
   }
 
