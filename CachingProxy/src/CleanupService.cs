@@ -122,25 +122,17 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
     var keptCount = 0;
     long keptBytes = 0;
     // What the content store saves, read off each copy in cas/: a copy with N names holds one body for the N - 1
-    // cache files linked to it, which would otherwise take N - 1 bodies, so it saves N - 2 of them. Counted from
-    // the copy alone, it does not depend on the order the walk meets a copy and its URLs - which it would if the
-    // cache files were credited as they are walked: a migration links bodies the walk has already passed, and
-    // their copies would count against the savings until the next run.
+    // cache files linked to it, which would otherwise take N - 1 bodies, so it saves N - 2 of them. The copies
+    // are walked after every cache file, so each count is read once this run has deleted what it deletes, and
+    // names exactly the cache files counted as kept. Crediting the cache files as they were walked instead, by
+    // the digest in their metadata, would charge the copies of bodies a migration links behind the walk.
     var storePrefix = ContentStore.GetRootPrefix(localCachePath);
     long savedBytes = 0;
     foreach (var filePath in Directory.EnumerateFiles(localCachePath, "*", SearchOption.AllDirectories))
     {
       cancellationToken.ThrowIfCancellationRequested();
-      FileInfo fileInfo;
-      try
-      {
-        fileInfo = new FileInfo(filePath);
-      }
-      catch (Exception ex)
-      {
-        logger.LogDebug(ex, "Failed to get FileInfo for {Path}", filePath);
+      if (filePath.StartsWith(storePrefix, StringComparison.Ordinal) || FileInfoOf(filePath) is not { } fileInfo)
         continue;
-      }
       // A metadata file is exempt from the access-time cutoff: evicting it from under a busy artifact
       // would strand bytes with no media type to serve them as, forcing a refetch. It lives and dies
       // with its artifact instead, so the only one worth deleting here is an orphan.
@@ -149,26 +141,6 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
         if (!File.Exists(CacheFileProvider.GetMetadataOwnerPath(filePath)) && TryDelete(fileInfo))
           continue;
         CountKept(fileInfo);
-        continue;
-      }
-
-      // A store copy shares its inode, and so its last-access time, with every cache file linked to it: it
-      // goes idle exactly when the last of them does, and the same pass removes them all. It has no metadata
-      // and no retention of its own - retention ends a URL's name, and bytes still linked elsewhere stay. But
-      // once no cache file links to it, it goes whether idle or not: its last URL went by retention, a
-      // revalidation or a 404, so it was likely read just before, and idleness alone would keep its bytes for
-      // another CleanupPeriod. A Share racing this deletion either linked the copy first, and so still holds
-      // the bytes, or finds it gone and stores the body anew.
-      // The times are read per path, not off the listing, which matters on NTFS: a listing there only
-      // refreshes them for the name a file was last used through.
-      if (filePath.StartsWith(storePrefix, StringComparison.Ordinal))
-      {
-        var names = ContentStore.GetLinkCount(filePath);
-        if ((fileInfo.LastAccessTimeUtc < cutoffUtc || names == 1) && TryDelete(fileInfo))
-          continue;
-        // Where the count cannot be read the copy is taken to serve one URL, saving nothing and costing nothing.
-        if (names is { } n && LengthOf(fileInfo) is { } stored)
-          savedBytes += ((long)n - 2) * stored;
         continue;
       }
 
@@ -190,6 +162,32 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
         }
         return metadata;
       }
+    }
+
+    // A store copy shares its inode, and so its last-access time, with every cache file linked to it: it goes idle
+    // exactly when the last of them does, and the same run removes them all. It has no metadata and no retention
+    // of its own - retention ends a URL's name, and bytes still linked elsewhere stay. But once no cache file links
+    // to it, it goes whether idle or not: its last URL went by retention, a revalidation or a 404, so it was likely
+    // read just before, and idleness alone would keep its bytes for another CleanupPeriod. Walked after the cache
+    // files, a copy whose last URL this run removed goes in this run too. A Share racing this deletion either
+    // linked the copy first, and so still holds the bytes, or finds it gone and stores the body anew.
+    // The times are read per path, not off the listing, which matters on NTFS: a listing there only refreshes them
+    // for the name a file was last used through.
+    var storeRoot = ContentStore.GetRoot(localCachePath);
+    var storeFiles = Directory.Exists(storeRoot)
+      ? Directory.EnumerateFiles(storeRoot, "*", SearchOption.AllDirectories)
+      : [];
+    foreach (var filePath in storeFiles)
+    {
+      cancellationToken.ThrowIfCancellationRequested();
+      if (FileInfoOf(filePath) is not { } fileInfo)
+        continue;
+      var names = ContentStore.GetLinkCount(filePath);
+      if ((fileInfo.LastAccessTimeUtc < cutoffUtc || names == 1) && TryDelete(fileInfo))
+        continue;
+      // Where the count cannot be read the copy is taken to serve one URL, saving nothing and costing nothing.
+      if (names is { } n && LengthOf(fileInfo) is { } stored)
+        savedBytes += ((long)n - 2) * stored;
     }
 
     var durationSeconds = stopwatch.Elapsed.TotalSeconds;
@@ -261,6 +259,19 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
       keptCount++;
       keptBytes += size;
       return size;
+    }
+
+    FileInfo? FileInfoOf(string path)
+    {
+      try
+      {
+        return new FileInfo(path);
+      }
+      catch (Exception ex)
+      {
+        logger.LogDebug(ex, "Failed to get FileInfo for {Path}", path);
+        return null;
+      }
     }
 
     // Length can throw where the time fields only return a sentinel; a file racing us out of existence is
