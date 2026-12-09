@@ -102,7 +102,7 @@ public static class Program
       app.UseDeveloperExceptionPage();
     }
 
-    app.UseOurPrometheusScrapingEndpoint();
+    app.UseOurPrometheusScrapingEndpoint(app.Services.GetRequiredService<CachingProxyConfig>().MetricsPort);
 
     app.ConfigureOurApp(app.Configuration);
 

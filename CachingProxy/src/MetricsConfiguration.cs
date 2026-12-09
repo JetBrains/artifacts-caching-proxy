@@ -116,14 +116,24 @@ public static class MetricsConfiguration
     })
     .AddMeter(CachingProxyMetrics.MeterName);
 
+  // The exporter's default path, spelled out for the port-restricted predicate.
+  private const string ScrapePath = "/metrics";
+
   /// <summary>
   /// The scrape endpoint, pinned to the Prometheus text format. Prometheus prefers OpenMetrics, where the
   /// exporter adds a _created sample to every counter and histogram series; nothing reads them, and they
   /// cost as many samples as the counters and histograms themselves have series.
+  /// <para>With <paramref name="metricsPort"/> set it answers only on a connection to that local port, see
+  /// <see cref="CachingProxyConfig.MetricsPort"/>; anywhere else /metrics is an ordinary path.</para>
   /// </summary>
-  public static IApplicationBuilder UseOurPrometheusScrapingEndpoint(this IApplicationBuilder app) =>
+  public static IApplicationBuilder UseOurPrometheusScrapingEndpoint(this IApplicationBuilder app, int? metricsPort = null) =>
     app.UseOpenTelemetryPrometheusScrapingEndpoint(
-      meterProvider: null, predicate: null, path: null,
+      meterProvider: null,
+      // A predicate replaces the path match, so it has to make that match too.
+      predicate: metricsPort is { } port
+        ? context => context.Connection.LocalPort == port && context.Request.Path == ScrapePath
+        : null,
+      path: null,
       configureBranchedPipeline: static branch => branch.Use(static (context, next) =>
       {
         context.Request.Headers.Accept = "text/plain;version=0.0.4";

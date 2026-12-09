@@ -222,6 +222,12 @@ public class CachingProxyConfig
 
   public string? UserAgentComment { get; init; }
 
+  // The local port /metrics answers on. Set it and every other port treats /metrics as an ordinary path,
+  // so a load balancer or Service in front of the public port no longer publishes the metrics (MRI-6098).
+  // The deployment opens the port (ASPNETCORE_HTTP_PORTS) and keeps it off anything public. Unset, every
+  // port answers, as before.
+  public int? MetricsPort { get; init; }
+
   // The redirector URL the prefixes are served under (MRI-4855): a prefix's public root is this plus its
   // path, which is what a RewriteUrls endpoint's links are rewritten to. Null - no rewriting - by default.
   public string? PublicUrl { get; init; }
