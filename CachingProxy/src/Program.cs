@@ -10,6 +10,7 @@ using Amazon.Extensions.NETCore.Setup;
 using Amazon.Runtime;
 using Amazon.S3;
 using DotNetEnv.Configuration;
+using Duende.AccessTokenManagement;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -109,6 +110,8 @@ public static class Program
     return app.RunAsync();
   }
 
+  internal const string ClientCredentialsTokenCacheName = "ClientCredentialsTokens";
+
   public static IWebHostBuilder ConfigureOurServices(this IWebHostBuilder webHostBuilder) => webHostBuilder.ConfigureServices((context, services) =>
   {
     services
@@ -136,6 +139,15 @@ public static class Program
       // instead of FusionCache's own internal MemoryCache, so the configured clock actually applies.
       .WithRegisteredMemoryCache();
 
+    // Duende's client-credentials tokens get a cache of their own, memory only like every other upstream
+    // token. On the shared one above they reached Redis (L2) in the clear (MRI-6098). Duende takes this
+    // keyed HybridCache over the default one; the prefix keeps its keys apart in the shared IMemoryCache.
+    services.AddFusionCache(ClientCredentialsTokenCacheName)
+      .AsKeyedHybridCache(ServiceProviderKeys.ClientCredentialsTokenCache)
+      .WithRegisteredMemoryCache()
+      .WithCacheKeyPrefix()
+      .WithoutDistributedCache();
+
     // Opt-in L2 (distributed) cache: wired only when a Redis connection string is configured, so
     // disk/dev runs stay L1-only with no Redis dependency. Mirrors the S3 conditional below. The
     // per-status DistributedCacheDuration applied in ResponseCache.PutStatusCode takes effect once this runs.
@@ -145,10 +157,6 @@ public static class Program
       // CachedResponse holds an IHeaderDictionary that MemoryPack can't serialize on its own, so a
       // custom formatter (registered globally) maps it to/from a serializable surrogate.
       CachedResponseFormatter.Register();
-      // Duende's client-credentials token cache also flows through this FusionCache (as HybridCache),
-      // so its (non-MemoryPackable) ClientCredentialsToken needs a formatter too, else L2 serialization
-      // fails and Duende falls back to no token caching.
-      ClientCredentialsTokenFormatter.Register();
 
       // Parsed up front rather than handed over as a string, so the timeouts below are explicit. One
       // multiplexer carries the whole process's L2 traffic, so a command going nowhere has to vacate
