@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -84,12 +85,16 @@ public static class Program
 
     var app = builder.Build();
 
-    // See the UseSentry() comment above.
+    // See the UseSentry() comment above. TaskScheduler.UnobservedTaskException is process-wide, so this
+    // also catches an abandoned task that has nothing to do with Redis (a stray fire-and-forget
+    // elsewhere, an SDK bug) - those still need to reach Sentry as an error, same as before this handler
+    // existed. Only the known Redis/FusionCache noise is downgraded to a warning.
     var unobservedTaskExceptionLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("JetBrains.CachingProxy.UnobservedTaskException");
     TaskScheduler.UnobservedTaskException += (_, e) =>
     {
       e.SetObserved();
-      unobservedTaskExceptionLogger.LogWarning(e.Exception, "An abandoned background task faulted after something stopped waiting on it");
+      var isRedisNoise = e.Exception.Flatten().InnerExceptions.All(static exc => exc is RedisException or RedisTimeoutException or OperationCanceledException);
+      unobservedTaskExceptionLogger.Log(isRedisNoise ? LogLevel.Warning : LogLevel.Error, e.Exception, "An abandoned background task faulted after something stopped waiting on it");
     };
 
     if (app.Environment.IsDevelopment())
