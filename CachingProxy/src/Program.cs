@@ -48,7 +48,12 @@ public static class Program
     var builder = WebApplication.CreateBuilder(args);
 
     // Registers the Sentry logger provider too: Logging.AddSentry() on top would capture everything twice.
-    builder.WebHost.UseSentry();
+    // UnobservedTaskException capture is off: FusionCache's distributed-cache hard timeout cancels and
+    // abandons a stalled Redis op rather than awaiting it (so one wedged connection can't hold up a
+    // request), and the abandoned task's eventual fault then has nothing left observing it. Observed and
+    // logged explicitly below instead, so it's gated by the same Logging:Sentry:LogLevel knob as the
+    // Redis/FusionCache warnings it's otherwise indistinguishable from, rather than captured raw.
+    builder.WebHost.UseSentry(options => options.DisableUnobservedTaskExceptionCapture());
 
     if (builder.Environment.IsDevelopment())
     {
@@ -78,6 +83,14 @@ public static class Program
         .AddOtlpExporter());
 
     var app = builder.Build();
+
+    // See the UseSentry() comment above.
+    var unobservedTaskExceptionLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("JetBrains.CachingProxy.UnobservedTaskException");
+    TaskScheduler.UnobservedTaskException += (_, e) =>
+    {
+      e.SetObserved();
+      unobservedTaskExceptionLogger.LogWarning(e.Exception, "An abandoned background task faulted after something stopped waiting on it");
+    };
 
     if (app.Environment.IsDevelopment())
     {
