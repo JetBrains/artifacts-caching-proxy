@@ -426,6 +426,35 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
     Assert.DoesNotContain("@scope/package", myUpstreamServer.LastRawTarget);
   }
 
+  [Theory]
+  // What reaches the proxy once decoded is %2e, %41, ...: the client double-encoded an unreserved character,
+  // and the upstream would get it decoded once more. Every rule matches the form with the escape in it.
+  [InlineData("/real/maven-metadata%252exml")]
+  [InlineData("/real/%2541.jar")]
+  [InlineData("/real/a%255Fb.jar")]
+  [InlineData("/real/a%257Eb.jar")]
+  [InlineData("/real/a%2532.jar")]
+  public async Task A_Double_Encoded_Unreserved_Character_Is_Bad_Request(string url)
+  {
+    // MRI-6098: the rules and the fetch must read one path.
+    await AssertGetResponse(url, HttpStatusCode.BadRequest, (message, bytes) =>
+    {
+      AssertStatusHeader(message, CachingProxyStatus.BAD_REQUEST);
+      Assert.Equal("Invalid request path", Encoding.UTF8.GetString(bytes));
+    });
+  }
+
+  [Theory]
+  // A reserved character is escaped the same way in the request and in the upstream URI, so it carries no
+  // second meaning: these stay ordinary requests.
+  [InlineData("/real/@scope%252fpackage")]
+  [InlineData("/real/name%2520with%2520escapes.jar")]
+  public async Task A_Double_Encoded_Reserved_Character_Is_Not_Refused(string url)
+  {
+    using var response = await myServer.CreateRequest(url).GetAsync();
+    Assert.NotEqual(HttpStatusCode.BadRequest, response.StatusCode);
+  }
+
   [Fact]
   public async Task Path_With_Multiple_Slashes_Is_Bad_Request()
   {
