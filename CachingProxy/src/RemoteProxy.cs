@@ -42,6 +42,14 @@ public partial class RemoteProxy(
   [GeneratedRegex(@"^([\x20a-zA-Z_\-0-9./+@:!~]|%[0-9a-fA-F]{2})+$", RegexOptions.Compiled)]
   private static partial Regex OurGoodPathChars { get; }
 
+  // An escaped ALPHA, DIGIT, '-', '.', '_' or '~'. Kestrel has already decoded the path once, so one left here
+  // was double-encoded by the client. System.Uri decodes it again when it builds the upstream URI and the
+  // cache key, while every rule below (the ".." check, RejectedPaths, the caching profile) matches this
+  // form: "maven-metadata%2exml" slips past a rule for "maven-metadata.xml" and is still fetched as that
+  // (MRI-6098). Reserved characters stay escaped in both forms, so "%2F" and "%40" are fine.
+  [GeneratedRegex("%(?:2[DE]|3[0-9]|4[1-9A-F]|5[0-9AF]|6[1-9A-F]|7[0-9AE])", RegexOptions.IgnoreCase)]
+  private static partial Regex OurEscapedUnreserved { get; }
+
   private readonly Regex? myBlacklistRegex = !string.IsNullOrWhiteSpace(config.BlacklistUrlRegex) ?
     new Regex(config.BlacklistUrlRegex, RegexOptions.Compiled) : null;
 
@@ -78,7 +86,8 @@ public partial class RemoteProxy(
     }
 
     var requestPath = context.Request.Path.Value!;
-    if (requestPath.Contains("..", StringComparison.Ordinal) || !OurGoodPathChars.IsMatch(requestPath))
+    if (requestPath.Contains("..", StringComparison.Ordinal) || !OurGoodPathChars.IsMatch(requestPath) ||
+        OurEscapedUnreserved.IsMatch(requestPath))
     {
       await SetStatusAsync(context, CachingProxyStatus.BAD_REQUEST, CachedResponse.InvalidPath);
       return null;
