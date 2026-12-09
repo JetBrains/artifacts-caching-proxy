@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http.Headers;
@@ -51,8 +52,11 @@ public static class AuthExtensions
   public static IServiceCollection AddUpstreamAuth(this IServiceCollection services, IConfiguration configuration)
   {
     ClientCredentialsTokenManagementBuilder? tokenManagement = null;
+    var byClientId = new Dictionary<string, (string Name, UpstreamAuth Auth)>(StringComparer.Ordinal);
     foreach (var (name, auth) in configuration.Get<CachingProxyConfig>()?.UpstreamAuth ?? [])
     {
+      ValidateTokenRealms(name, auth);
+
       // Google workload identity mode: the token is exchanged on demand by GoogleWorkloadIdentityTokenProvider,
       // so only the shape is checked. First, so a CodeArtifact prefix cannot hide a stray audience.
       if (auth.IsGoogleWorkloadIdentity)
@@ -89,6 +93,8 @@ public static class AuthExtensions
 
       if (string.IsNullOrEmpty(auth.ClientId))
         continue;
+
+      RejectConflictingClientId(byClientId, name, auth);
 
       // GitHub App mode (ClientId is the JWT issuer, PrivateKey is the signing key): the installation
       // token is minted on demand by GitHubAppInstallationTokenProvider, so there is no Duende client to
@@ -419,6 +425,34 @@ public static class AuthExtensions
     {
       return null;
     }
+  }
+
+  // An entry is compared as a raw prefix of the realm URL, so its own shape is the whole check. Without the
+  // trailing slash "https://auth.docker.io" would also admit "https://auth.docker.io.evil.tld/", and userinfo
+  // would put the real host after an '@' (MRI-6098).
+  private static void ValidateTokenRealms(string name, UpstreamAuth auth)
+  {
+    foreach (var realm in auth.TokenRealms)
+    {
+      if (!Uri.TryCreate(realm, UriKind.Absolute, out var uri) || !uri.IsSecureOrLoopback() || uri.UserInfo.Length > 0 ||
+          uri.Query.Length > 0 || uri.Fragment.Length > 0 || !realm.EndsWith('/'))
+        throw new ArgumentException(
+          $"UpstreamAuth '{name}' has TokenRealms entry '{realm}', which is not an absolute HTTPS URL ending in '/'.");
+    }
+  }
+
+  // Duende registers one client per ClientId, and its token cache and the GitHub App one are both keyed on it,
+  // so entries sharing a ClientId share a token. Right for one client listed twice, as the two Space entries
+  // are; wrong when the rest of the credential differs, since one would be sent the other's token (MRI-6098).
+  private static void RejectConflictingClientId(
+    Dictionary<string, (string Name, UpstreamAuth Auth)> byClientId, string name, UpstreamAuth auth)
+  {
+    if (byClientId.TryAdd(auth.ClientId!, (name, auth))) return;
+    var (otherName, other) = byClientId[auth.ClientId!];
+    if (other.TokenEndpoint != auth.TokenEndpoint || other.ClientSecret != auth.ClientSecret || other.Scope != auth.Scope ||
+        other.PrivateKey != auth.PrivateKey || other.GitHubApiBaseUrl != auth.GitHubApiBaseUrl)
+      throw new ArgumentException(
+        $"UpstreamAuth '{name}' and '{otherName}' share ClientId '{auth.ClientId}' with different credentials.");
   }
 }
 

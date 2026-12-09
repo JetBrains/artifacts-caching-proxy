@@ -27,6 +27,7 @@ public partial class RemoteServers : EndpointDataSource
     var authScopes = config.UpstreamAuth.Values
       .SelectMany(static auth => auth.UrlPrefixes.Select(urlPrefix => (urlPrefix, auth))).ToArray();
 
+    RejectUngatedAncestorsOfGated(config.Prefixes, parsed);
     var endpoints = new Endpoint[config.Prefixes.Length];
     var hasGatedOciPrefix = false;
     logger.LogInformation("Creating {Count} endpoints", config.Prefixes.Length);
@@ -286,6 +287,28 @@ public partial class RemoteServers : EndpointDataSource
   // Without '%', a value cannot smuggle in the '%2e%2e' that System.Uri collapses, nor a '%2F'.
   [GeneratedRegex("^[A-Za-z0-9._~-]+$")]
   private static partial Regex OurPlaceholderValue { get; }
+
+  /// <summary>
+  /// Refuses an ungated prefix whose upstream contains a gated prefix's. The cache key is the resolved upstream
+  /// alone, and GetUpstreamUri keeps a request inside its own prefix's base, which is no help when that base is
+  /// the wider one: "/open/secure/a.jar" would be a hit on the gated prefix's entry, served to anyone. The
+  /// MRI-4842 shape, reached by configuration rather than by path (MRI-6098). A template is left to
+  /// InForeignAuthScope, which already refuses another entry's scope per request.
+  /// </summary>
+  private static void RejectUngatedAncestorsOfGated(CachingProxyPrefix[] prefixes, ParsedPrefix[] parsed)
+  {
+    for (var open = 0; open < parsed.Length; open++)
+    {
+      if (parsed[open].IsGated || parsed[open].UpstreamTemplate != null) continue;
+      var openBase = parsed[open].RemoteUri.GetHostPortPath();
+      for (var gated = 0; gated < parsed.Length; gated++)
+      {
+        if (parsed[gated].IsGated && parsed[gated].RemoteUri.GetHostPortPath().StartsWith(openBase, StringComparison.Ordinal))
+          throw new ArgumentException(
+            $"Ungated prefix '{prefixes[open].Prefix}' contains gated prefix '{prefixes[gated].Prefix}' and would serve its cache to anyone.");
+      }
+    }
+  }
 
   private static Uri PublicRootOf(Uri publicUrl, string prefixPath) =>
     new(publicUrl.AbsoluteUri + prefixPath.TrimStart('/') + '/', UriKind.Absolute);

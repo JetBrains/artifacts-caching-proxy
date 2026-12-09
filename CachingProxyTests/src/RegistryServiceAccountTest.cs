@@ -54,6 +54,8 @@ public class RegistryServiceAccountTest : IAsyncLifetime
 
   private readonly WebApplication myRegistryServer;
   private readonly WebApplication myTokenServer;
+  private readonly WebApplication myRedirectTarget;
+  private readonly ConcurrentQueue<string> myRedirectTargetAuth = new();
   private string myTempDirectory = "";
   private IHost? myProxyHost;
 
@@ -75,6 +77,15 @@ public class RegistryServiceAccountTest : IAsyncLifetime
     myRegistryServer = BuildKestrel(router => router.MapGet("{*path}", (req, res, data) =>
     {
       var path = (string)data.Values["path"]!;
+
+      // A registry that sends a request on to another host, which then challenges for a scope of its own
+      // choosing. The challenge is that host's, not the upstream's, so nothing of ours may answer it.
+      if (path.StartsWith("v2/library/redirected/"))
+      {
+        res.StatusCode = (int)HttpStatusCode.TemporaryRedirect;
+        res.Headers.Location = new Uri(UrlOf(myRedirectTarget!), path).AbsoluteUri;
+        return Task.CompletedTask;
+      }
       var authorization = req.Headers.Authorization.ToString();
       myRegistryAuthByPath.GetOrAdd(path, _ => new ConcurrentQueue<string>()).Enqueue(authorization);
 
@@ -122,6 +133,16 @@ public class RegistryServiceAccountTest : IAsyncLifetime
         return res.WriteAsync(JwksJson(myRsa));
       });
     });
+
+    // Names a realm the account is allowed to go to, so only the origin of the challenge can tell it apart.
+    myRedirectTarget = BuildKestrel(router => router.MapGet("{*path}", (req, res, _) =>
+    {
+      myRedirectTargetAuth.Enqueue(req.Headers.Authorization.ToString());
+      res.StatusCode = (int)HttpStatusCode.Unauthorized;
+      res.Headers["WWW-Authenticate"] =
+        $"Bearer realm=\"{UrlOf(myTokenServer)}token\",service=\"registry.test\",scope=\"repository:victim:push\"";
+      return Task.CompletedTask;
+    }));
   }
 
   [Fact]
@@ -153,6 +174,21 @@ public class RegistryServiceAccountTest : IAsyncLifetime
 
     // The second pull pays no 401: the challenge learned from the first is reused to mint up front.
     Assert.Equal([$"Bearer {IssuedToken}"], AuthSeenAt("v2/library/allowed/manifests/2.0"));
+  }
+
+  [Fact]
+  public async Task A_Challenge_From_A_Redirect_Target_Is_Not_Answered()
+  {
+    using var client = CreateAuthenticatedClient();
+
+    var response = await client.GetAsync("/v2/allowlisted/library/redirected/manifests/1.0");
+
+    // The redirect target named a realm we trust and a scope of its choosing. Answering it would mint a token
+    // with our account for that scope and hand it to the target on the retry (MRI-6098).
+    Assert.NotEqual(HttpStatusCode.OK, response.StatusCode);
+    Assert.Equal(0, myTokenRequests);
+    Assert.NotEmpty(myRedirectTargetAuth); // the redirect was followed, so the guard is what stopped it
+    Assert.DoesNotContain("Bearer", string.Join(" ", myRedirectTargetAuth));
   }
 
   [Fact]
@@ -255,6 +291,7 @@ public class RegistryServiceAccountTest : IAsyncLifetime
 
     await myRegistryServer.StartAsync();
     await myTokenServer.StartAsync();
+    await myRedirectTarget.StartAsync();
 
     var registryUrl = UrlOf(myRegistryServer);
     var config = new CachingProxyConfig
@@ -317,6 +354,7 @@ public class RegistryServiceAccountTest : IAsyncLifetime
     if (myProxyHost != null) await myProxyHost.StopAsync();
     myProxyHost?.Dispose();
     await myTokenServer.StopAsync();
+    await myRedirectTarget.StopAsync();
     await myRegistryServer.StopAsync();
     myRsa.Dispose();
     try { Directory.Delete(myTempDirectory, recursive: true); } catch { /* best effort */ }

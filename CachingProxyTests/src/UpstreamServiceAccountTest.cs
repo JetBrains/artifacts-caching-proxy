@@ -50,6 +50,48 @@ public class UpstreamServiceAccountTest
     Assert.Contains("only one of Username/Password", exception.Message);
   }
 
+  [Theory]
+  [InlineData("https://auth.docker.io")] // no trailing slash: would also admit auth.docker.io.evil.tld
+  [InlineData("https://auth.docker.io@evil.example.com/")] // the host is the one after the '@'
+  [InlineData("http://auth.docker.io/")] // the account would travel in cleartext
+  [InlineData("auth.docker.io/")] // not absolute
+  [InlineData("https://auth.docker.io/?x=1/")]
+  public void A_Token_Realm_That_Could_Match_Another_Host_Is_Rejected(string realm)
+  {
+    // The entry is a raw prefix of the realm URL, so a loose one sends the account to a realm a spoofed
+    // upstream names on a host of its own (MRI-6098).
+    var exception = Assert.Throws<ArgumentException>(() => Configure(("Username", "svc"), ("Password", "pat"), ("TokenRealms:0", realm)));
+    Assert.Contains("TokenRealms", exception.Message);
+  }
+
+  [Fact]
+  public void One_Client_Listed_Twice_Is_Fine()
+  {
+    // The deployed Space shape: two entries, one client, the same secret.
+    ConfigureTwo(("ClientSecret", "s"), ("ClientSecret", "s"));
+  }
+
+  [Fact]
+  public void One_ClientId_With_Different_Credentials_Is_Rejected()
+  {
+    // One cached token per ClientId: the second entry would be sent a token minted with the first's secret.
+    var exception = Assert.Throws<ArgumentException>(() => ConfigureTwo(("ClientSecret", "s"), ("ClientSecret", "other")));
+    Assert.Contains("share ClientId", exception.Message);
+  }
+
+  private static void ConfigureTwo((string Key, string Value) first, (string Key, string Value) second)
+  {
+    var values = new Dictionary<string, string?>();
+    foreach (var (entry, (key, value)) in new[] { ("a", first), ("b", second) })
+    {
+      values[$"UpstreamAuth:{entry}:UrlPrefixes:0"] = $"{entry}.example.com/";
+      values[$"UpstreamAuth:{entry}:ClientId"] = "shared-client";
+      values[$"UpstreamAuth:{entry}:TokenEndpoint"] = "https://auth.example.com/token";
+      values[$"UpstreamAuth:{entry}:{key}"] = value;
+    }
+    new ServiceCollection().AddUpstreamAuth(new ConfigurationBuilder().AddInMemoryCollection(values).Build());
+  }
+
   [Fact]
   public void No_Credential_At_All_Is_Fine()
   {

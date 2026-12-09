@@ -529,7 +529,10 @@ public partial class RemoteProxy(
       request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cached);
 
     var response = await httpClient.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-    if (response.StatusCode != HttpStatusCode.Unauthorized ||
+    // After a followed redirect this is the redirect target's response, and so is its challenge: answering
+    // it would mint a token with our credential for whatever scope that host names, and the retry below
+    // would hand it the token. Only the upstream's own challenge is ours to answer (MRI-6098).
+    if (response.StatusCode != HttpStatusCode.Unauthorized || !AnsweredByUpstream(response, upstreamUri) ||
         RegistryTokenProvider.TryParseChallenge(response, upstreamUri) is not { } challenge)
       return response;
 
@@ -548,6 +551,12 @@ public partial class RemoteProxy(
       return await httpClient.Client.SendAsync(retry, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
     }
   }
+
+  private static bool AnsweredByUpstream(HttpResponseMessage response, Uri upstreamUri) =>
+    response.RequestMessage?.RequestUri is { } answered &&
+    string.Equals(answered.Scheme, upstreamUri.Scheme, StringComparison.Ordinal) &&
+    string.Equals(answered.Host, upstreamUri.Host, StringComparison.OrdinalIgnoreCase) &&
+    answered.Port == upstreamUri.Port;
 
   // An HttpRequestMessage cannot be re-sent, so a retry needs a copy. Carries over the conditional
   // revalidation headers and the forwarded Accept, but not the Authorization the caller is replacing.

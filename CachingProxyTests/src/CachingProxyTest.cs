@@ -281,6 +281,16 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
   }
 
   [Fact]
+  public async Task An_Upstream_Body_Is_Served_With_Nosniff()
+  {
+    // The upstream picks the Content-Type of what we replay on our own origin; nosniff keeps a browser from
+    // second-guessing it into HTML (MRI-6098). Twice, so both the fetch and the stored copy are covered.
+    for (var i = 0; i < 2; i++)
+      await AssertGetResponse("/real/a.html", HttpStatusCode.OK, (message, _) =>
+        Assert.Equal("nosniff", string.Join(",", message.Headers.GetValues("X-Content-Type-Options"))));
+  }
+
+  [Fact]
   public async Task File_Name_With_Spaces()
   {
     await AssertGetResponse("/real/name with spaces.jar", HttpStatusCode.OK, (message, bytes) => AssertStatusHeader(message, CachingProxyStatus.MISS));

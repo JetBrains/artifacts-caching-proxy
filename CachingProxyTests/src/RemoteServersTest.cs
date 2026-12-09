@@ -126,6 +126,37 @@ public class RemoteServersTest
     Assert.Equal(expected, ourPublicPrefix.GetUpstreamUri(remainingPath)?.AbsoluteUri, ignoreCase: true);
 
   [Fact]
+  public void An_Ungated_Prefix_Above_A_Gated_One_Is_Refused()
+  {
+    // Nothing in a request is wrong here, so GetUpstreamUri cannot refuse it: the ungated base simply contains
+    // the gated one, and the cache key follows the upstream alone. Startup has to (MRI-6098).
+    var exception = Assert.Throws<ArgumentException>(() => Build(new CachingProxyConfig
+    {
+      Prefixes =
+      [
+        new CachingProxyPrefix("/open=packages.example.com/maven"),
+        new CachingProxyPrefix("/secure=packages.example.com/maven/secure", IsPrivate: true),
+      ],
+    }));
+    Assert.Contains("'/open=packages.example.com/maven'", exception.Message);
+  }
+
+  [Fact]
+  public void A_Gated_Prefix_Above_An_Ungated_One_Is_Fine()
+  {
+    // The deployed shape: public repositories inside a private bucket. A request through the gated parent
+    // already needs a signature, so reaching the public child's entries that way gives nothing away.
+    Assert.Equal(2, Build(new CachingProxyConfig
+    {
+      Prefixes =
+      [
+        new CachingProxyPrefix("/files=files.example.com/bucket", IsPrivate: true),
+        new CachingProxyPrefix("/public=files.example.com/bucket/public"),
+      ],
+    }).Length);
+  }
+
+  [Fact]
   public void A_Public_Prefix_Cannot_Resolve_To_A_Gated_Prefixs_Upstream()
   {
     // MRI-4842 end to end at this layer: /private carries a credential (and therefore [Authorize]) while

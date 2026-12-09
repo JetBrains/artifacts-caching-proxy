@@ -294,6 +294,14 @@ public static class Program
   public static void ConfigureOurApp(this IApplicationBuilder app, IConfiguration configuration)
   {
     var config = configuration.Get<CachingProxyConfig>()!;
+    // Every body served here is an upstream's, under the upstream's Content-Type. nosniff keeps a browser
+    // from reading one as HTML when that type is missing or generic (MRI-6098).
+    app.Use(static (context, next) =>
+    {
+      context.Response.Headers.XContentTypeOptions = "nosniff";
+      return next(context);
+    });
+
     app.UseRouting();
     app.UseHealthChecks("/health");
     app.UseInboundAuth();
