@@ -95,6 +95,15 @@ public class RemoteServersTest
   [InlineData("%2e%2e/secure/a.jar")]
   [InlineData(".%2e/secure/a.jar")]
   [InlineData("\r\n//evil.example.com/x")] // System.Uri strips CR/LF, exposing the reference beneath
+  // Dot segments behind an encoded separator, which System.Uri leaves inside one segment: an upstream that
+  // decodes "%2F" before resolving climbs out of the base (MRI-6098). The dots come decoded once already, as
+  // Kestrel hands over a client's "%252e", so ValidateRequestAsync's ".." check never saw them.
+  [InlineData("x%2F%2e%2e%2F%2e%2e%2Fsecure%2Fa.jar")]
+  [InlineData("x%2f..%2f..%2fsecure%2fa.jar")]
+  [InlineData("..%2f..%2fsecure%2fa.jar")]
+  [InlineData("x%5C%2e%2e%5C%2e%2e%5Csecure%5Ca.jar")] // a backslash is a separator to some upstreams
+  [InlineData("a/%2e%2e%2Fsecure/a.jar")] // mixed: a real slash, then an encoded one
+  [InlineData("a%2F.%2Fb.jar")] // "." resolves inside, but no legitimate path names it either
   public void A_Remainder_That_Leaves_The_Configured_Base_Has_No_Upstream(string remainingPath) =>
     Assert.Null(ourPublicPrefix.GetUpstreamUri(remainingPath));
 
@@ -107,12 +116,12 @@ public class RemoteServersTest
   // ':' stays legal for OCI digest references, and %2f stays encoded for npm scoped packages.
   [InlineData("v2/img/manifests/sha256:abcdef", "https://packages.example.com/maven/open/v2/img/manifests/sha256:abcdef")]
   [InlineData("@scope%2fpackage", "https://packages.example.com/maven/open/@scope%2fpackage")]
+  // Dots that are only part of a name stay legal behind an encoded separator.
+  [InlineData("@scope%2f..pkg", "https://packages.example.com/maven/open/@scope%2f..pkg")]
+  [InlineData("a%2f.hidden%2fb.jar", "https://packages.example.com/maven/open/a%2f.hidden%2fb.jar")]
   [InlineData("name with spaces.jar", "https://packages.example.com/maven/open/name%20with%20spaces.jar")]
   [InlineData("a//b.jar", "https://packages.example.com/maven/open/a//b.jar")] // an inner empty segment is the upstream's business
   [InlineData("sub/../a.jar", "https://packages.example.com/maven/open/a.jar")] // dot segments that stay inside
-  // %2f is a character of the segment, not a separator, so this cannot climb out: it keys as the literal
-  // escaped path. ValidateRequestAsync rejects the shape anyway, on the ".." in the request path.
-  [InlineData("..%2f..%2fsecure%2fa.jar", "https://packages.example.com/maven/open/..%2f..%2fsecure%2fa.jar")]
   public void A_Remainder_Inside_The_Configured_Base_Resolves(string? remainingPath, string expected) =>
     Assert.Equal(expected, ourPublicPrefix.GetUpstreamUri(remainingPath)?.AbsoluteUri, ignoreCase: true);
 

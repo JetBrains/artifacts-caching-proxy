@@ -477,6 +477,13 @@ public partial class RemoteServers : EndpointDataSource
     }
 
     /// <summary>
+    /// Whether <paramref name="escapedPath"/> has a "." or ".." segment once its encoded separators,
+    /// "%2F" and "%5C", count as separators too. Decoded once, as an upstream would.
+    /// </summary>
+    private static bool HasHiddenDotSegment(string escapedPath) =>
+      Uri.UnescapeDataString(escapedPath).Split('/', '\\').Any(static segment => segment is "." or "..");
+
+    /// <summary>
     /// The rewrite to apply to a body under <paramref name="rule"/>, or null for none. On the host of the
     /// redirector deployment a signed request came through, if it named one (MRI-4855).
     /// </summary>
@@ -523,6 +530,12 @@ public partial class RemoteServers : EndpointDataSource
       // "/open2/" cannot pass as a child of "/open/"; Ordinal because the key is case-sensitive too.
       if (!upstream.GetHostPortPath().StartsWith(baseUri.GetHostPortPath(), StringComparison.Ordinal))
         return null;
+
+      // System.Uri resolves only the dot segments it can see. "%2F" is data to it, so "x%2F..%2Fsecure" stays
+      // one segment and passes the check above, while an upstream that decodes "%2F" before resolving would
+      // climb out of the base with this prefix's credential. The dots arrive decoded once already (a client
+      // sends "%252e"), past ValidateRequestAsync's ".." check. No legitimate path names "." or "..".
+      if (HasHiddenDotSegment(upstream.AbsolutePath)) return null;
 
       if (InForeignAuthScope(upstream)) return null;
 
