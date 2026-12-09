@@ -502,8 +502,11 @@ public partial class RemoteServers : EndpointDataSource
     /// <summary>
     /// Whether <paramref name="escapedPath"/> has a "." or ".." segment once its encoded separators,
     /// "%2F" and "%5C", count as separators too. Decoded once, as an upstream would.
+    /// <para>Without a '%' there is nothing hidden: System.Uri has already resolved every literal dot segment.
+    /// Most artifact paths have none, so they skip the decode and the split.</para>
     /// </summary>
     private static bool HasHiddenDotSegment(string escapedPath) =>
+      escapedPath.Contains('%') &&
       Uri.UnescapeDataString(escapedPath).Split('/', '\\').Any(static segment => segment is "." or "..");
 
     /// <summary>
