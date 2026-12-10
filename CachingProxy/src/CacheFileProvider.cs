@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Tasks;
 using Microsoft.Net.Http.Headers;
 
 namespace JetBrains.CachingProxy;
@@ -143,6 +144,27 @@ public static class CacheFileProvider
 
   /// <summary>The cache file metadata belongs to. Only valid when <see cref="IsMetadata"/> holds.</summary>
   public static string GetMetadataOwnerPath(string metadataPath) => metadataPath[..^ourMetadataSuffix.Length];
+
+  /// <summary>
+  /// Replaces the metadata of <paramref name="cacheFilePath"/> in one rename, so a concurrent reader gets the old
+  /// text or the new one and never a partial write, which it would take for no metadata and refetch over. A temp
+  /// file a crash leaves behind ages out like any other file (see CleanupService).
+  /// </summary>
+  public static async Task WriteMetadataAsync(string cacheFilePath, string text)
+  {
+    var metadataPath = GetMetadataPath(cacheFilePath);
+    var tempPath = metadataPath + ".tmp." + Guid.NewGuid();
+    try
+    {
+      await File.WriteAllTextAsync(tempPath, text);
+      File.Move(tempPath, metadataPath, overwrite: true);
+    }
+    finally
+    {
+      if (File.Exists(tempPath))
+        File.Delete(tempPath);
+    }
+  }
 
   extension(Uri uri)
   {

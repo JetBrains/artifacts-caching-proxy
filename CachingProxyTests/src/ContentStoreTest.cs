@@ -207,6 +207,43 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
   }
 
   [Fact]
+  public void Migration_Never_Stores_A_Body_That_Replaced_The_One_It_Hashed()
+  {
+    // A store can rename a newer body onto the entry after the migration's last check. Sharing the path then would
+    // put that body in the store under the digest of the one hashed, and every URL reusing the digest would serve it.
+    var config = NewConfig(minSizeBytes: 64);
+    var store = NewStore(config);
+    var oldBody = RandomNumberGenerator.GetBytes(500);
+    var newBody = RandomNumberGenerator.GetBytes(500);
+    var storedAt = DateTime.UtcNow - TimeSpan.FromDays(1);
+    var entry = StoreEntry(config, "entry", oldBody, new CacheEntryMetadata(storedAt, "application/java-archive"));
+    var newMetadata = new CacheEntryMetadata(storedAt + TimeSpan.FromHours(1), "application/java-archive");
+
+    var migration = new ContentStoreMigration(new FakeTimeProvider(DateTimeOffset.UtcNow), config, store, NewMetrics(config),
+      NullLogger<ContentStoreMigration>.Instance)
+    {
+      // What CachingProxy.DownloadToDiskAsync does: the old head goes, a whole new file is renamed into place, then
+      // its own head is written.
+      BeforeShare = path =>
+      {
+        var tempPath = path + ".tmp.test";
+        File.WriteAllBytes(tempPath, newBody);
+        File.Delete(CacheFileProvider.GetMetadataPath(path));
+        File.Move(tempPath, path, overwrite: true);
+        File.WriteAllText(CacheFileProvider.GetMetadataPath(path), newMetadata.Format());
+      },
+    };
+    migration.MigrateAll(CancellationToken.None);
+
+    var blob = ContentStore.GetBlobPath(config.LocalCachePath, Sha256(oldBody));
+    Assert.Equal(oldBody, File.ReadAllBytes(blob));
+    Assert.False(File.Exists(ContentStore.GetBlobPath(config.LocalCachePath, Sha256(newBody))));
+    Assert.Equal(newBody, File.ReadAllBytes(entry));
+    Assert.Equal(newMetadata, ReadMetadata(entry));
+    Assert.Empty(Directory.EnumerateFiles(config.LocalCachePath, "*.tmp.*", SearchOption.AllDirectories));
+  }
+
+  [Fact]
   public void Migration_Keeps_The_Newer_Last_Access_Of_Two_Twins()
   {
     var config = NewConfig();

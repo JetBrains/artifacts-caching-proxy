@@ -37,6 +37,9 @@ public sealed class ContentStoreMigration(
 
   public readonly record struct Summary(int Stored, int Reused, int Unshared, int Changed, long HashedBytes);
 
+  /// <summary>Called after the last check and before the share. Public for tests, which land a concurrent store here.</summary>
+  public Action<string>? BeforeShare { get; init; }
+
   protected override async Task ExecuteAsync(CancellationToken stoppingToken)
   {
     if (!store.IsEnabled || !config.ContentStore.MigrateExisting)
@@ -125,32 +128,43 @@ public sealed class ContentStoreMigration(
     var lastWrite = info.LastWriteTimeUtc;
     var lastAccess = info.LastAccessTimeUtc;
 
-    var digest = Hash(path, throttle, cancellationToken);
-    hashedBytes += length;
-    myHashedBytesCounter.Add(length);
-
-    // Our read is not a client's: put the last-access time back, or this pass would make every idle body
-    // look freshly used to cleanup.
-    try
-    {
-      File.SetLastAccessTimeUtc(path, lastAccess);
-    }
-    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-    {
-      logger.LogDebug(e, "Could not restore the last-access time of {Path}", path);
-    }
-
-    if (!Unchanged())
-      return Outcome.Changed;
+    // Hashed and shared through a name of our own rather than the path, which a store can rename another body
+    // onto at any moment: sharing the path would hand the store whatever body is there by then, under the digest
+    // of the one we read, and every URL that later reuses that digest would serve it. A store only ever renames a
+    // whole new file into place, never writes into one, so the bytes behind our name stay the ones we hashed.
+    var snapshotPath = path + ".tmp." + Guid.NewGuid();
+    if (HardLink.TryCreate(path, snapshotPath, out _) != HardLink.Result.Created)
+      return Outcome.NotEligible;
 
     var aliasPath = path + ".tmp." + Guid.NewGuid();
     try
     {
+      var digest = Hash(snapshotPath, throttle, cancellationToken);
+      hashedBytes += length;
+      myHashedBytesCounter.Add(length);
+
+      // Our read is not a client's: put the last-access time back, or this pass would make every idle body
+      // look freshly used to cleanup.
+      try
+      {
+        File.SetLastAccessTimeUtc(snapshotPath, lastAccess);
+      }
+      catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+      {
+        logger.LogDebug(e, "Could not restore the last-access time of {Path}", path);
+      }
+
+      if (!Unchanged())
+        return Outcome.Changed;
+
+      BeforeShare?.Invoke(path);
+
       Outcome outcome;
-      switch (store.Share(path, digest, length, aliasPath, lastAccess, ContentStore.ShareSource.Migration))
+      switch (store.Share(snapshotPath, digest, length, aliasPath, lastAccess, ContentStore.ShareSource.Migration))
       {
         case ContentStore.ShareOutcome.Stored:
-          // The cache file itself is now the store's copy; only the metadata is left to say so.
+          // The cache file itself is now the store's copy, unless a store replaced it meanwhile, which also
+          // replaced the metadata checked below.
           outcome = Outcome.Stored;
           break;
 
@@ -179,13 +193,15 @@ public sealed class ContentStoreMigration(
       // Recorded only if nothing rewrote the metadata meanwhile; if something did, the file is still linked
       // and the next pass simply hashes it again.
       if (ReadText(metadataPath) == metadataText)
-        File.WriteAllText(metadataPath, (metadata with { Sha256 = digest }).Format());
+        CacheFileProvider.WriteMetadataAsync(path, (metadata with { Sha256 = digest }).Format()).GetAwaiter().GetResult();
       return outcome;
     }
     finally
     {
       if (File.Exists(aliasPath))
         File.Delete(aliasPath);
+      if (File.Exists(snapshotPath))
+        File.Delete(snapshotPath);
     }
 
     bool Unchanged()

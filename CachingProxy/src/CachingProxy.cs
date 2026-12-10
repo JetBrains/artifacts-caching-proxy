@@ -379,6 +379,9 @@ public class CachingProxy
       // has by now streamed to the client in full, turning cache bookkeeping into a client-visible error.
       try
       {
+        // The old head goes first, so a reader between the rename and the new head's write finds no head and
+        // takes the key lock, rather than serving these bytes under the validators and digest of the old ones.
+        DeleteMetadata(cachedFile);
         File.Move(source, cachedFile, true);
       }
       catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -448,7 +451,7 @@ public class CachingProxy
   // whose companion never got written reads as absent, so honouring a client disconnect here would trade
   // a completed store for a guaranteed refetch.
   private Task WriteMetadataAsync(string cacheFilePath, CacheEntryMetadata metadata) =>
-    CatchSilentlyAsync(() => File.WriteAllTextAsync(CacheFileProvider.GetMetadataPath(cacheFilePath), metadata.Format()));
+    CatchSilentlyAsync(() => CacheFileProvider.WriteMetadataAsync(cacheFilePath, metadata.Format()));
 
   // Metadata is meaningless without its cache file, so the two are always dropped together.
   private void DeleteMetadata(string cacheFilePath) =>
