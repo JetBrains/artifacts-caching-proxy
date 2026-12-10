@@ -291,6 +291,12 @@ public class S3CachingMiddlewareTest(UpstreamTestServer upstreamServer)
       {
         Assert.Equal([nameof(CachingProxyStatus.MISS), nameof(CachingProxyStatus.MISS)], statuses);
         Assert.DoesNotContain(responses, r => r.Headers.Location?.OriginalString == path);
+        // The one that went around the lock relayed the body without a probe or an upload of its own: the
+        // partition lock stays the only way to S3. The leader sent its client to the bucket.
+        var relayed = responses.Single(r => r.StatusCode == HttpStatusCode.OK);
+        Assert.Equal(UpstreamTestServer.SlowBodyChunkSize * 8, (await relayed.Content.ReadAsByteArrayAsync()).Length);
+        Assert.Equal(1, myS3.GetObjectCalls);
+        Assert.Equal(1, myS3.PutObjectCalls);
       }
       foreach (var response in responses) response.Dispose();
     }

@@ -2733,6 +2733,9 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
         Assert.Equal(UpstreamTestServer.SlowBodyChunkSize * 8, (await response.Content.ReadAsByteArrayAsync()).Length);
         response.Dispose();
       }
+
+      using var again = await proxy.Server.CreateRequest("/slow/slow-body.bin?a=1").GetAsync();
+      AssertStatusHeader(again, CachingProxyStatus.HIT);
     }
     finally
     {

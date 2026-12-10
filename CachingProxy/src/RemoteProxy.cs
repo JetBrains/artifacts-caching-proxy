@@ -630,6 +630,40 @@ public partial class RemoteProxy(
   public static bool FollowsSelfRedirects(CachingProfile? profile) => profile is { Oci: true };
 
   /// <summary>
+  /// Answers a request that went around its key lock (see <see cref="KeyLockState.Bypass"/>) straight from the
+  /// upstream, storing nothing. Only the permit holder probes or writes the store: that keeps the S3 work per
+  /// prefix within the partition lock, and a fill nobody tracks can neither duplicate the holder's upload nor
+  /// publish its body under the holder's metadata. A negative answer is still cached, as for any request.
+  /// </summary>
+  public async Task RelayWithoutStoringAsync(HttpContext context, string cacheKey, CacheDuration cacheDuration,
+    Uri upstreamUri, UpstreamAuth? auth, CachingRule? rule, CachingProfile? profile)
+  {
+    using var response = await ProcessAsync(context, cacheKey, cacheDuration, upstreamUri, auth, rule, profile);
+    if (response == null)
+      return;
+
+    var contentLength = response.Content.Headers.ContentLength;
+    try
+    {
+      await using var source = await response.Content.ReadAsStreamAsync(context.RequestAborted);
+      var relayed = await UpstreamBody.CopyAsync(source, context.Response.Body, null, null, IdleReadTimeout, context.RequestAborted);
+      if (contentLength != null && relayed != contentLength)
+      {
+        logger.LogWarning(Event.NotMatchedContentLength, "Expected {ContentLength} bytes from Content-Length, but relayed {Length}: {RequestPath}",
+          contentLength, relayed, context.Request.Path);
+        context.Abort();
+        return;
+      }
+      AddContentBytes(context, CachingProxyStatus.MISS, relayed);
+    }
+    catch (IncompleteUpstreamBodyException e)
+    {
+      logger.LogWarning(Event.IncompleteUpstreamBody, "Aborting {RequestPath}: {Reason}", context.Request.Path, e.Message);
+      context.Abort();
+    }
+  }
+
+  /// <summary>
   /// Sends the client back to the URL it asked for, so it asks again with its header timer reset (see
   /// <see cref="OciPendingUpstreams"/>). The query rides along: the redirector's signature covers it, so the next
   /// request authenticates like this one, until the signature expires. Relative, so it stays on whichever host

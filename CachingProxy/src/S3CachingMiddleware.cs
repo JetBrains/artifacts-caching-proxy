@@ -156,6 +156,13 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
         return;
       }
 
+      if (keyLock.State == KeyLockState.Bypass)
+      {
+        await remoteProxy.RelayWithoutStoringAsync(context, s3Key, remoteServer.CacheDuration, upstreamUri,
+          remoteServer.Auth, rule, remoteServer.Profile);
+        return;
+      }
+
       // Nothing known yet for this object: probe S3 with the ranged prefetch (HEAD and GET alike).
       // The shared-key check also serves as the post-lock re-check for the verb-agnostic values (a
       // leader's inlined small object or negative result), so waiters serve those without re-probing.
