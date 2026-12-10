@@ -31,6 +31,7 @@ public class CachingProxy
 
   // By the whole key: unlike S3, a disk has no partition to protect, only duplicate fetches of one object.
   private readonly KeyLocks<string> myKeyLocks;
+  private readonly CachingProxyMetrics myMetrics;
 
   private const int BUFFER_SIZE = 81920;
 
@@ -41,7 +42,8 @@ public class CachingProxy
     RemoteProxy remoteProxy,
     ResponseCache responseCache,
     ContentStore contentStore,
-    TimeProvider timeProvider)
+    TimeProvider timeProvider,
+    CachingProxyMetrics metrics)
   {
     myLocalCachePath = config.LocalCachePath;
     if (string.IsNullOrEmpty(myLocalCachePath))
@@ -64,6 +66,7 @@ public class CachingProxy
       ? TimeSpan.FromSeconds(config.IdleReadTimeoutSec)
       : Timeout.InfiniteTimeSpan;
     myKeyLocks = new KeyLocks<string>(static cacheKey => cacheKey, config, timeProvider);
+    myMetrics = metrics;
   }
 
   public async Task InvokeAsync(HttpContext context)
@@ -100,9 +103,12 @@ public class CachingProxy
       // S3CachingMiddleware coalesces. Otherwise a herd that misses the CDN (a query string it keys on and we
       // drop) fetches the object once per request. A HEAD stores no body, so it has nothing to coalesce, and
       // queuing it behind a GET's fill would hold back a head that may well be cached already.
+      var followsSelfRedirects = RemoteProxy.FollowsSelfRedirects(remoteServer.Profile);
       using var keyLock = HttpMethods.IsHead(context.Request.Method)
         ? new KeyLock(KeyLockState.Bypass, null)
-        : await myKeyLocks.AcquireAsync(cacheKey, context.RequestAborted);
+        : await myKeyLocks.AcquireAsync(cacheKey, followsSelfRedirects, context.RequestAborted);
+      if (keyLock.BypassReason != KeyLockBypassReason.None)
+        myMetrics.IncrementKeyLockBypass(keyLock.BypassReason, remoteServer.ProfileName);
       switch (keyLock.State)
       {
         case KeyLockState.SendBack:
@@ -112,7 +118,8 @@ public class CachingProxy
         case KeyLockState.AcquiredAfterWaiting:
           if (await ServeStoredAsync(context, remoteServer, upstreamUri, cacheKey, rule, variant, StaleCopy.Serve))
             return;
-          if (!RemoteProxy.IsReplayable(await myResponseCache.GetCachedStatusCode(cacheKey, context.RequestAborted), isHead: false))
+          if (followsSelfRedirects &&
+              !RemoteProxy.IsReplayable(await myResponseCache.GetCachedStatusCode(cacheKey, context.RequestAborted), isHead: false))
           {
             await myRemoteProxy.RedirectToSelfAsync(context, rule);
             return;

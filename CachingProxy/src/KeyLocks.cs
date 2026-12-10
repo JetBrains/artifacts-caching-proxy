@@ -16,22 +16,41 @@ public enum KeyLockState
   /// <summary>
   /// The permit came after waiting behind a request for the same key, which has done whatever upstream work there
   /// was. What it left is the answer: a fresh copy to serve, a copy still stale because it could not revalidate it
-  /// (serve that rather than spend another upstream timeout), or nothing, and then the client asks again. A wait
-  /// behind only other keys of the partition ends in <see cref="Acquired"/>: nobody filled this one.
+  /// (serve that rather than spend another upstream timeout), or nothing. With nothing, a client that follows a
+  /// redirect to its own URL asks again, and any other fetches it itself. A wait behind only other keys of the
+  /// partition ends in <see cref="Acquired"/>: nobody filled this one.
   /// </summary>
   AcquiredAfterWaiting,
 
-  /// <summary>Still queued after the budget: send the client back to ask again.</summary>
+  /// <summary>Still queued behind the same key after the budget: send the client back to ask again.</summary>
   SendBack,
 
-  /// <summary>The key has been queuing past the limit: go ahead without the permit.</summary>
+  /// <summary>Go ahead without the permit; <see cref="KeyLock.BypassReason"/> says why.</summary>
   Bypass,
 }
 
+/// <summary>Why a request went ahead without the permit; exported as the <c>reason</c> label.</summary>
+public enum KeyLockBypassReason
+{
+  None,
+
+  /// <summary>The key has been queuing past <see cref="OciPendingUpstreams.Limit"/>.</summary>
+  QueuedPastLimit,
+
+  /// <summary>The budget ran out behind a fill of the same key, for a client that does not follow a redirect to
+  /// its own URL: this request fetches the object a second time.</summary>
+  SameKey,
+
+  /// <summary>The budget ran out with only other keys of the partition ahead: nobody was filling this one.</summary>
+  OtherKeys,
+}
+
 /// <summary>The outcome of <see cref="KeyLocks{TPartition}.AcquireAsync"/>; disposing it releases the permit, if any.</summary>
-public readonly struct KeyLock(KeyLockState state, IDisposable? permit) : IDisposable
+public readonly struct KeyLock(KeyLockState state, IDisposable? permit, KeyLockBypassReason bypassReason = KeyLockBypassReason.None) : IDisposable
 {
   public KeyLockState State => state;
+
+  public KeyLockBypassReason BypassReason => bypassReason;
 
   public void Dispose() => permit?.Dispose();
 }
@@ -42,10 +61,14 @@ public readonly struct KeyLock(KeyLockState state, IDisposable? permit) : IDispo
 /// <para>A queued request has no response head to send until the fill is done, and a fill can take minutes: the
 /// leader may be relaying a multi-gigabyte body to its own client as it stores it. Docker 29 and BuildKit give up
 /// after 30 s without a head, Gradle after its 30 s read timeout. So the wait is bounded by the upstream head
-/// budget, after which the caller sends the client back to ask again (see <see cref="RemoteProxy.RedirectToSelfAsync"/>),
-/// and its own timers restart on each hop. For the same reason a request that waited never starts upstream work of
-/// its own (see <see cref="KeyLockState.AcquiredAfterWaiting"/>): queue and upstream timeout back to back would be
-/// twice the budget without a head.</para>
+/// budget, after which the caller sends an OCI client back to ask again (see <see cref="RemoteProxy.RedirectToSelfAsync"/>),
+/// and its own timers restart on each hop. For the same reason an OCI request that waited never starts upstream
+/// work of its own (see <see cref="KeyLockState.AcquiredAfterWaiting"/>): queue and upstream timeout back to back
+/// would be twice the budget without a head.</para>
+/// <para>Any other client fetches on its own instead (see <see cref="RemoteProxy.FollowsSelfRedirects"/>), and so
+/// does a request queued only behind other keys of its partition, which nobody is filling: the partition bounds the
+/// S3 work per prefix, and once a holder has kept it past the budget, the few requests that go around it are a
+/// trickle.</para>
 /// <para>That loop ends when the leader does. A silent upstream or a stalled client ends it soon enough, but an
 /// upstream that trickles keeps the permit for as long as it trickles, and Docker 26 follows any number of
 /// redirects. So once a key has been queuing for <see cref="OciPendingUpstreams.Limit"/>, its requests stop
@@ -81,7 +104,7 @@ public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, C
   private readonly ConcurrentDictionary<string, int> myContenders = new();
 
   /// <summary>The budget is real time, not the domain clock: it is an I/O watchdog.</summary>
-  public async ValueTask<KeyLock> AcquireAsync(string key, CancellationToken requestAborted)
+  public async ValueTask<KeyLock> AcquireAsync(string key, bool followsSelfRedirects, CancellationToken requestAborted)
   {
     myContenders.AddOrUpdate(key, 1, static (_, n) => n + 1);
     var held = false;
@@ -97,7 +120,7 @@ public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, C
       free.Dispose();
 
       if (QueuedPastLimit(key))
-        return new KeyLock(KeyLockState.Bypass, null);
+        return new KeyLock(KeyLockState.Bypass, null, KeyLockBypassReason.QueuedPastLimit);
 
       // Counted only now that the permit is taken: whoever entered first, the holder may be another request for
       // this key, and that one stays counted until it lets go.
@@ -113,6 +136,11 @@ public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, C
       }
       catch (OperationCanceledException) when (!requestAborted.IsCancellationRequested)
       {
+        if (!sameKeyAhead)
+          return new KeyLock(KeyLockState.Bypass, null, KeyLockBypassReason.OtherKeys);
+        if (!followsSelfRedirects)
+          return new KeyLock(KeyLockState.Bypass, null, KeyLockBypassReason.SameKey);
+
         var now = timeProvider.GetUtcNow();
         myQueuing.AddOrUpdate(key, static (_, now) => new Queuing(now, now), static (_, queuing, now) => queuing with { LastSeen = now }, now);
         return new KeyLock(KeyLockState.SendBack, null);
