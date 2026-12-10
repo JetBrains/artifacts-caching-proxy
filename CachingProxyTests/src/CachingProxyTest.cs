@@ -2249,6 +2249,42 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
   }
 
   [Fact]
+  public async Task Stale_Copy_Is_Revalidated_Once_While_The_Upstream_Fails()
+  {
+    // A failed revalidation caches nothing, so the copy stays stale. A request that waited for it to fail serves
+    // the copy as it is rather than spend another upstream timeout on top of its wait: back to back, the two
+    // would outlast the 30 s a client gives a response head.
+    var server = CreateRefreshAfterServer(TimeSpan.FromMinutes(1));
+    myUpstreamServer.Revalidate = UpstreamTestServer.RevalidateBehavior.Ok;
+    myUpstreamServer.RevalidateContent = "v1";
+    using (var miss = await server.CreateRequest("/real/revalidate.txt").GetAsync())
+      AssertStatusHeader(miss, CachingProxyStatus.MISS);
+
+    myTimeProvider.Advance(TimeSpan.FromMinutes(2));
+    myUpstreamServer.Revalidate = UpstreamTestServer.RevalidateBehavior.Forbidden;
+    myUpstreamServer.RevalidateDelayMs = 500;
+    try
+    {
+      var before = myUpstreamServer.RevalidateRequestCount;
+      var responses = await Task.WhenAll(
+        server.CreateRequest("/real/revalidate.txt").GetAsync(),
+        server.CreateRequest("/real/revalidate.txt").GetAsync());
+
+      Assert.Equal(before + 1, myUpstreamServer.RevalidateRequestCount);
+      foreach (var response in responses)
+      {
+        AssertStatusHeader(response, CachingProxyStatus.STALE);
+        Assert.Equal("v1", await response.Content.ReadAsStringAsync());
+        response.Dispose();
+      }
+    }
+    finally
+    {
+      myUpstreamServer.RevalidateDelayMs = 0;
+    }
+  }
+
+  [Fact]
   public async Task Stale_Upstream_NotModified_Is_Kept_And_Window_Resets()
   {
     var server = CreateRefreshAfterServer(TimeSpan.FromMinutes(1));
@@ -2665,6 +2701,32 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
 
       using var again = await proxy.Server.CreateRequest("/slow/slow-body.bin?a=1").GetAsync();
       AssertStatusHeader(again, CachingProxyStatus.HIT);
+    }
+    finally
+    {
+      myUpstreamServer.SlowBodyChunks = 20;
+      myUpstreamServer.SlowBodyChunkDelayMs = 200;
+    }
+  }
+
+  [Fact]
+  public async Task Head_Does_Not_Queue_Behind_A_Fill()
+  {
+    // A HEAD stores no body, so it has nothing to wait for: behind a ~4 s fill with a 1 s budget it would be sent
+    // back to ask again, though its answer never depended on the fill.
+    myUpstreamServer.SlowBodyChunks = 8;
+    myUpstreamServer.SlowBodyChunkDelayMs = 500;
+    try
+    {
+      var proxy = CreateTimeoutProxy(requestTimeoutSec: 1, idleReadTimeoutSec: 60);
+      var fill = proxy.Server.CreateRequest("/slow/slow-body.bin").GetAsync();
+      await Task.Delay(200);
+
+      using var head = await proxy.Server.CreateRequest("/slow/slow-body.bin").SendAsync(HttpMethod.Head.Method);
+      Assert.NotEqual(nameof(CachingProxyStatus.UPSTREAM_PENDING), head.Headers.GetValues(CachingProxyConstants.StatusHeader).Single());
+
+      using var filled = await fill;
+      AssertStatusHeader(filled, CachingProxyStatus.MISS);
     }
     finally
     {

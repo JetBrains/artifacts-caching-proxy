@@ -93,21 +93,37 @@ public class CachingProxy
 
     try
     {
-      if (await ServeStoredAsync(context, remoteServer, upstreamUri, cacheKey, rule, variant, mayRevalidate: false))
+      if (await ServeStoredAsync(context, remoteServer, upstreamUri, cacheKey, rule, variant, StaleCopy.Skip))
         return;
 
       // One request per object fetches it; the others queue here and then serve what it stored, the way
       // S3CachingMiddleware coalesces. Otherwise a herd that misses the CDN (a query string it keys on and we
-      // drop) fetches the object once per request.
-      using var keyLock = await myKeyLocks.AcquireAsync(cacheKey, context.RequestAborted);
-      if (keyLock == null)
+      // drop) fetches the object once per request. A HEAD stores no body, so it has nothing to coalesce, and
+      // queuing it behind a GET's fill would hold back a head that may well be cached already.
+      using var keyLock = HttpMethods.IsHead(context.Request.Method)
+        ? new KeyLock(KeyLockState.Bypass, null)
+        : await myKeyLocks.AcquireAsync(cacheKey, context.RequestAborted);
+      switch (keyLock.State)
       {
-        await myRemoteProxy.RedirectToSelfAsync(context, rule);
-        return;
-      }
+        case KeyLockState.SendBack:
+          await myRemoteProxy.RedirectToSelfAsync(context, rule);
+          return;
 
-      if (await ServeStoredAsync(context, remoteServer, upstreamUri, cacheKey, rule, variant, mayRevalidate: true))
-        return;
+        case KeyLockState.AcquiredAfterWaiting:
+          if (await ServeStoredAsync(context, remoteServer, upstreamUri, cacheKey, rule, variant, StaleCopy.Serve))
+            return;
+          if (!RemoteProxy.IsReplayable(await myResponseCache.GetCachedStatusCode(cacheKey, context.RequestAborted), isHead: false))
+          {
+            await myRemoteProxy.RedirectToSelfAsync(context, rule);
+            return;
+          }
+          break;
+
+        default:
+          if (await ServeStoredAsync(context, remoteServer, upstreamUri, cacheKey, rule, variant, StaleCopy.Revalidate))
+            return;
+          break;
+      }
 
       using var response = await myRemoteProxy.ProcessAsync(context, cacheKey,
         remoteServer.CacheDuration, upstreamUri, remoteServer.Auth, rule, remoteServer.Profile);
@@ -131,10 +147,18 @@ public class CachingProxy
     }
   }
 
-  // False when there is no stored copy to serve, or only one past its freshness window and not
-  // mayRevalidate: revalidating fetches from the upstream too, so it waits for the key lock like a miss.
+  // What to do with a stored copy past its freshness window. Revalidating fetches from the upstream, so it waits
+  // for the key lock like a miss, and a request that waited serves the copy as it is (see KeyLockState).
+  private enum StaleCopy
+  {
+    Skip,
+    Revalidate,
+    Serve,
+  }
+
+  // False when there is no stored copy to serve, or only a stale one to skip.
   private async Task<bool> ServeStoredAsync(HttpContext context, RemoteServers.RemoteServer remoteServer,
-    Uri upstreamUri, string cacheKey, CachingRule? rule, string? variant, bool mayRevalidate)
+    Uri upstreamUri, string cacheKey, CachingRule? rule, string? variant, StaleCopy staleCopy)
   {
     foreach (var contentEncoding in GetCacheLookupContentEncodings(context))
     {
@@ -154,8 +178,14 @@ public class CachingProxy
       // copy is fresh forever.
       if (rule?.RefreshAfter is { } refreshAfter && UtcNow - metadata.StoredAtUtc > refreshAfter)
       {
-        if (!mayRevalidate)
-          return false;
+        switch (staleCopy)
+        {
+          case StaleCopy.Skip:
+            return false;
+          case StaleCopy.Serve:
+            await ServeFileAsync(context, cachedFile, metadata, contentEncoding, CachingProxyStatus.STALE, rule);
+            return true;
+        }
         await RevalidateAndServeAsync(context, remoteServer, upstreamUri, cacheKey, contentEncoding, cachedFile, metadata, rule, variant);
         return true;
       }

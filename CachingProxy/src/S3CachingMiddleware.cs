@@ -138,11 +138,12 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
       // to its "aa/bb" prefix) so a concurrent HEAD and GET share one probe; the only verb-specific
       // outputs (large-object HEAD head, GET redirect) are cheap local work.
       using var keyLock = await myKeyLocks.AcquireAsync(s3Key, context.RequestAborted);
-      if (keyLock == null)
+      if (keyLock.State == KeyLockState.SendBack)
       {
         await remoteProxy.RedirectToSelfAsync(context, rule);
         return;
       }
+      var waited = keyLock.State == KeyLockState.AcquiredAfterWaiting;
 
       // Re-check after acquiring (double-checked locking): a prior leader may have populated the
       // verb-specific head (a large-object redirect or HEAD metadata) while we waited.
@@ -179,7 +180,10 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
         // verdict so the serve-from-probe paths below report REVALIDATED (kept after a 304) or STALE
         // (upstream unreachable) instead of MISS. A 200 re-stores and serves fresh; a 404 deletes it.
         var probeStatus = CachingProxyStatus.MISS;
-        if (rule?.RefreshAfter is { } refreshAfter && IsPastRefreshWindow(s3Object, refreshAfter))
+        var pastRefreshWindow = rule?.RefreshAfter is { } refreshAfter && IsPastRefreshWindow(s3Object, refreshAfter);
+        if (pastRefreshWindow && waited)
+          probeStatus = CachingProxyStatus.STALE;
+        else if (pastRefreshWindow)
         {
           // Only the upstream's own validators, never our "created-at" in place of a missing date. Ours
           // is our clock: a 304 touch moves it past a change the upstream (or a lagging replica of it)
@@ -283,6 +287,11 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
       // redirect is decided below, from a size only the upstream head can tell us, and the head has to
       // match that decision.
       fetchUpstream:
+      if (waited && !RemoteProxy.IsReplayable(await responseCache.GetCachedStatusCode(s3Key, context.RequestAborted), isHead))
+      {
+        await remoteProxy.RedirectToSelfAsync(context, rule);
+        return;
+      }
       linkTimeLeft = null;
       using var response = await remoteProxy.ProcessAsync(context, s3Key, remoteServer.CacheDuration, upstreamUri,
         auth: remoteServer.Auth, rule: rule, profile: remoteServer.Profile, writeBodyHead: false);

@@ -199,24 +199,14 @@ public partial class RemoteProxy(
     var maxCacheDuration = rule?.RefreshAfter;
 
     var cachedResponse = await responseCache.GetCachedStatusCode(cacheKey, context.RequestAborted);
-    switch (cachedResponse?.StatusCode)
+    if (IsReplayable(cachedResponse, isHead))
     {
-      case >= HttpStatusCode.BadRequest:
-        var replayed = cachedResponse with { StatusCode = ClientFacingStatus(cachedResponse.StatusCode) };
-        await SetStatusAsync(context, CachingProxyStatus.NEGATIVE_HIT, replayed, rule);
-        return null;
-
-      // The caller decides whether the key includes the HTTP method (the S3 backend does so to keep a
-      // large object's HEAD metadata distinct from its GET redirect), so such a redirect only ever
-      // replays for the same verb it was stored under. The redirect Location itself is verb-agnostic
-      // (the S3 backend signs it on the fly per request). A cached 2xx is replayed when it carries the
-      // full body (the S3 backend inlines small objects into the cache) or when the request is a HEAD
-      // (which needs only the metadata); a bodyless 2xx is never replayed to a GET, whose body lives
-      // on disk/S3 instead.
-      case >= HttpStatusCode.MultipleChoices:
-      case >= HttpStatusCode.OK when isHead || cachedResponse.Body != null:
+      if (cachedResponse.StatusCode >= HttpStatusCode.BadRequest)
+        await SetStatusAsync(context, CachingProxyStatus.NEGATIVE_HIT,
+          cachedResponse with { StatusCode = ClientFacingStatus(cachedResponse.StatusCode) }, rule);
+      else
         await SetStatusAsync(context, CachingProxyStatus.HIT, cachedResponse, rule);
-        return null;
+      return null;
     }
 
     var requestPath = context.Request.Path.Value!;
@@ -617,6 +607,19 @@ public partial class RemoteProxy(
                             response.Body == null && response.Headers.ContentLength == null;
     await response.InvokeAsync(context, rule, relaysUnsizedBody);
   }
+
+  /// <summary>
+  /// Whether <see cref="ProcessAsync"/> answers with <paramref name="cached"/> rather than asking the upstream. The
+  /// caller decides whether the key includes the HTTP method (the S3 backend does so to keep a large object's HEAD
+  /// metadata distinct from its GET redirect), so such a redirect only ever replays for the same verb it was stored
+  /// under. The redirect Location itself is verb-agnostic (the S3 backend signs it on the fly per request). A cached
+  /// 2xx is replayed when it carries the full body (the S3 backend inlines small objects into the cache) or when the
+  /// request is a HEAD (which needs only the metadata); a bodyless 2xx is never replayed to a GET, whose body lives
+  /// on disk/S3 instead.
+  /// </summary>
+  public static bool IsReplayable([NotNullWhen(true)] CachedResponse? cached, bool isHead) =>
+    cached?.StatusCode >= HttpStatusCode.MultipleChoices ||
+    cached?.StatusCode >= HttpStatusCode.OK && (isHead || cached.Body != null);
 
   /// <summary>
   /// Sends the client back to the URL it asked for, so it asks again with its header timer reset (see
