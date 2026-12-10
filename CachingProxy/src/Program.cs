@@ -145,7 +145,7 @@ public static class Program
     services.AddFusionCache(ClientCredentialsTokenCacheName)
       .AsKeyedHybridCache(ServiceProviderKeys.ClientCredentialsTokenCache)
       .WithRegisteredMemoryCache()
-      .WithCacheKeyPrefix()
+      .WithCacheKeyPrefixByCacheName()
       .WithoutDistributedCache();
 
     // Opt-in L2 (distributed) cache: wired only when a Redis connection string is configured, so
