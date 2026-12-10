@@ -83,7 +83,7 @@ public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, C
   /// <summary>The budget is real time, not the domain clock: it is an I/O watchdog.</summary>
   public async ValueTask<KeyLock> AcquireAsync(string key, CancellationToken requestAborted)
   {
-    var sameKeyAhead = myContenders.AddOrUpdate(key, 1, static (_, n) => n + 1) > 1;
+    myContenders.AddOrUpdate(key, 1, static (_, n) => n + 1);
     var held = false;
     try
     {
@@ -99,6 +99,9 @@ public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, C
       if (QueuedPastLimit(key))
         return new KeyLock(KeyLockState.Bypass, null);
 
+      // Counted only now that the permit is taken: whoever entered first, the holder may be another request for
+      // this key, and that one stays counted until it lets go.
+      var sameKeyAhead = myContenders.TryGetValue(key, out var contenders) && contenders > 1;
       using var bounded = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
       bounded.CancelAfter(myBudget);
       try
