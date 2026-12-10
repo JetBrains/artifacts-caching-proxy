@@ -358,7 +358,7 @@ public class CachingProxy
         var digest = Convert.ToHexStringLower(hash.GetHashAndReset());
         aliasFile = cachedFile + ".tmp." + Guid.NewGuid();
         // Just served, so the URL counts as read now, whatever its copy's last-access time was.
-        switch (myContentStore.Share(tempFile, digest, writtenLength, aliasFile, UtcNow, ContentStore.ShareSource.Store))
+        switch (myContentStore.Share(tempFile, digest, writtenLength, aliasFile, UtcNow))
         {
           case ContentStore.ShareOutcome.Stored:
             sha256 = digest;

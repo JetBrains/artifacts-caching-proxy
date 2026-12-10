@@ -125,7 +125,7 @@ public class CleanupService(TimeProvider timeProvider, CachingProxyConfig config
     // cache files linked to it, which would otherwise take N - 1 bodies, so it saves N - 2 of them. The copies
     // are walked after every cache file, so each count is read once this run has deleted what it deletes, and
     // names exactly the cache files counted as kept. Crediting the cache files as they were walked instead, by
-    // the digest in their metadata, would charge the copies of bodies a migration links behind the walk.
+    // the digest in their metadata, would charge the copies of bodies a store links behind the walk.
     var storePrefix = ContentStore.GetRootPrefix(localCachePath);
     long savedBytes = 0;
     foreach (var filePath in Directory.EnumerateFiles(localCachePath, "*", SearchOption.AllDirectories))
