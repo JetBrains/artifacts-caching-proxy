@@ -206,6 +206,109 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     Assert.Equal(default(ContentStoreMigration.Summary), migration.MigrateAll(CancellationToken.None));
   }
 
+  [Theory]
+  [InlineData(1)] // the first entry recorded, stored as the copy of its digest
+  [InlineData(2)] // its twin, replaced by a link to that copy
+  public void Migration_Drops_An_Entry_Whose_Store_Landed_Before_The_Digest_Was_Recorded(int landOnRecord)
+  {
+    // The digest is recorded after a check that the metadata is still the one read, by a rename that cannot be
+    // conditional on it. A store landing in between has its head replaced by the migration's, over a body the
+    // migration never hashed: the entry has to go, or that body is served under the validators of the old one.
+    var config = NewConfig(minSizeBytes: 64);
+    var store = NewStore(config);
+    var oldBody = RandomNumberGenerator.GetBytes(500);
+    var newBody = RandomNumberGenerator.GetBytes(500);
+    var storedAt = DateTime.UtcNow - TimeSpan.FromDays(1);
+    var first = StoreEntry(config, "first", oldBody, new CacheEntryMetadata(storedAt, "application/java-archive"));
+    var second = StoreEntry(config, "second", oldBody, new CacheEntryMetadata(storedAt, "application/java-archive"));
+    var newMetadata = new CacheEntryMetadata(storedAt + TimeSpan.FromHours(1), "application/java-archive");
+
+    string? landed = null;
+    var records = 0;
+    var migration = new ContentStoreMigration(new FakeTimeProvider(DateTimeOffset.UtcNow), config, store, NewMetrics(config),
+      NullLogger<ContentStoreMigration>.Instance)
+    {
+      BeforeRecord = path =>
+      {
+        if (++records != landOnRecord)
+          return;
+        landed = path;
+        LandAStore(path, newBody, newMetadata);
+      },
+    };
+    var summary = migration.MigrateAll(CancellationToken.None);
+
+    Assert.NotNull(landed);
+    Assert.Equal(1, summary.Changed);
+    Assert.False(File.Exists(landed));
+    Assert.False(File.Exists(CacheFileProvider.GetMetadataPath(landed)));
+
+    var kept = landed == first ? second : first;
+    Assert.Equal(oldBody, File.ReadAllBytes(kept));
+    Assert.Equal(Sha256(oldBody), ReadMetadata(kept).Sha256);
+    Assert.Equal(oldBody, File.ReadAllBytes(ContentStore.GetBlobPath(config.LocalCachePath, Sha256(oldBody))));
+  }
+
+  [Fact]
+  public void Migration_Leaves_Entries_Alone_Where_File_Identities_Cannot_Be_Read()
+  {
+    // The check after the digest is recorded compares file identities; without them it would pass whatever landed.
+    var config = NewConfig(minSizeBytes: 64);
+    var store = NewStore(config);
+    var body = RandomNumberGenerator.GetBytes(500);
+    var metadata = new CacheEntryMetadata(DateTime.UtcNow - TimeSpan.FromDays(1), "application/java-archive");
+    var entry = StoreEntry(config, "entry", body, metadata);
+
+    var migration = new ContentStoreMigration(new FakeTimeProvider(DateTimeOffset.UtcNow), config, store, NewMetrics(config),
+      NullLogger<ContentStoreMigration>.Instance)
+    {
+      GetIdentity = _ => null,
+    };
+
+    Assert.Equal(default(ContentStoreMigration.Summary), migration.MigrateAll(CancellationToken.None));
+    Assert.Equal(body, File.ReadAllBytes(entry));
+    Assert.Equal(metadata, ReadMetadata(entry));
+  }
+
+  // What CachingProxy.DownloadToDiskAsync does: the old head goes, a whole new file is renamed into place, then its
+  // own head is written.
+  private static void LandAStore(string path, byte[] body, CacheEntryMetadata metadata)
+  {
+    var tempPath = path + ".tmp.test";
+    File.WriteAllBytes(tempPath, body);
+    File.Delete(CacheFileProvider.GetMetadataPath(path));
+    File.Move(tempPath, path, overwrite: true);
+    File.WriteAllText(CacheFileProvider.GetMetadataPath(path), metadata.Format());
+  }
+
+  [Fact]
+  public void Migration_Never_Stores_A_Body_That_Replaced_The_One_It_Hashed()
+  {
+    // A store can rename a newer body onto the entry after the migration's last check. Sharing the path then would
+    // put that body in the store under the digest of the one hashed, and every URL reusing the digest would serve it.
+    var config = NewConfig(minSizeBytes: 64);
+    var store = NewStore(config);
+    var oldBody = RandomNumberGenerator.GetBytes(500);
+    var newBody = RandomNumberGenerator.GetBytes(500);
+    var storedAt = DateTime.UtcNow - TimeSpan.FromDays(1);
+    var entry = StoreEntry(config, "entry", oldBody, new CacheEntryMetadata(storedAt, "application/java-archive"));
+    var newMetadata = new CacheEntryMetadata(storedAt + TimeSpan.FromHours(1), "application/java-archive");
+
+    var migration = new ContentStoreMigration(new FakeTimeProvider(DateTimeOffset.UtcNow), config, store, NewMetrics(config),
+      NullLogger<ContentStoreMigration>.Instance)
+    {
+      BeforeShare = path => LandAStore(path, newBody, newMetadata),
+    };
+    migration.MigrateAll(CancellationToken.None);
+
+    var blob = ContentStore.GetBlobPath(config.LocalCachePath, Sha256(oldBody));
+    Assert.Equal(oldBody, File.ReadAllBytes(blob));
+    Assert.False(File.Exists(ContentStore.GetBlobPath(config.LocalCachePath, Sha256(newBody))));
+    Assert.Equal(newBody, File.ReadAllBytes(entry));
+    Assert.Equal(newMetadata, ReadMetadata(entry));
+    Assert.Empty(Directory.EnumerateFiles(config.LocalCachePath, "*.tmp.*", SearchOption.AllDirectories));
+  }
+
   [Fact]
   public void Migration_Keeps_The_Newer_Last_Access_Of_Two_Twins()
   {
