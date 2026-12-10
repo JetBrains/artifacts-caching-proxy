@@ -174,7 +174,7 @@ public class CachingProxyConfig
   // An idle bound rather than a total one because only the former can tell a slow transfer from a dead
   // one - the distinction that matters for OCI layers, where a single blob runs to gigabytes and any total
   // budget generous enough for it is useless as a hang detector. SocketsHttpHandler has no equivalent
-  // setting, so it is applied around the copy loop (see CachingProxy.CopyToTwoStreamsAsync).
+  // setting, so it is applied around the copy loop (see UpstreamBody.CopyAsync).
   //
   // Sized for total silence, not slowness: a progressing transfer resets it on every read, so this only
   // trips on a genuinely stalled connection.

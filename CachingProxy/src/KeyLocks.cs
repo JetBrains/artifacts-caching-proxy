@@ -66,13 +66,13 @@ public readonly struct KeyLock(KeyLockState state, IDisposable? permit, KeyLockB
 /// work of its own (see <see cref="KeyLockState.AcquiredAfterWaiting"/>): queue and upstream timeout back to back
 /// would be twice the budget without a head.</para>
 /// <para>Any other client fetches on its own instead (see <see cref="RemoteProxy.FollowsSelfRedirects"/>), and so
-/// does a request queued only behind other keys of its partition, which nobody is filling: the partition bounds the
-/// S3 work per prefix, and once a holder has kept it past the budget, the few requests that go around it are a
-/// trickle.</para>
+/// does a request queued only behind other keys of its partition, which nobody is filling. A request that goes
+/// around the lock relays the upstream body and stores nothing (see <see cref="RemoteProxy.RelayWithoutStoringAsync"/>),
+/// so the partition still bounds the S3 work per prefix.</para>
 /// <para>That loop ends when the leader does. A silent upstream or a stalled client ends it soon enough, but an
 /// upstream that trickles keeps the permit for as long as it trickles, and Docker 26 follows any number of
 /// redirects. So once a key has been queuing for <see cref="OciPendingUpstreams.Limit"/>, its requests stop
-/// queuing and fill on their own, in parallel, from the moment they arrive, until one of them finds the permit
+/// queuing and fetch on their own, in parallel, from the moment they arrive, until one of them finds the permit
 /// free. Per instance, on the domain clock: the bound needs to be roughly right, not shared.</para>
 /// </summary>
 public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, CachingProxyConfig config, TimeProvider timeProvider)
@@ -99,14 +99,23 @@ public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, C
   // escape, the second whether anyone still does.
   private sealed record Queuing(DateTimeOffset Since, DateTimeOffset LastSeen);
 
-  // Requests per key that hold the permit or queue for it. A partition can span many keys (S3 locks a whole
-  // prefix), so this is what tells a wait behind a fill of the same key from a wait behind other keys.
-  private readonly ConcurrentDictionary<string, int> myContenders = new();
+  // Per key, while any request holds its permit or queues for it. A partition can span many keys (S3 locks a whole
+  // prefix), so this is what tells a wait behind a fill of the same key from a wait behind other keys: whether this
+  // key holds the permit when the budget runs out, and whether a holder of it let go while the request waited.
+  private readonly ConcurrentDictionary<string, Contention> myContention = new();
+
+  private sealed class Contention
+  {
+    // -1 once removed from the map: a request that finds it so enters a fresh one.
+    public int Contenders;
+    public bool Held;
+    public long Fills;
+  }
 
   /// <summary>The budget is real time, not the domain clock: it is an I/O watchdog.</summary>
   public async ValueTask<KeyLock> AcquireAsync(string key, bool followsSelfRedirects, CancellationToken requestAborted)
   {
-    myContenders.AddOrUpdate(key, 1, static (_, n) => n + 1);
+    var contention = Enter(key);
     var held = false;
     try
     {
@@ -115,16 +124,16 @@ public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, C
       {
         myQueuing.TryRemove(key, out _);
         held = true;
-        return new KeyLock(KeyLockState.Acquired, new Permit(this, key, free));
+        return new KeyLock(KeyLockState.Acquired, new Permit(this, key, contention, free));
       }
       free.Dispose();
 
       if (QueuedPastLimit(key))
         return new KeyLock(KeyLockState.Bypass, null, KeyLockBypassReason.QueuedPastLimit);
 
-      // Counted only now that the permit is taken: whoever entered first, the holder may be another request for
-      // this key, and that one stays counted until it lets go.
-      var sameKeyAhead = myContenders.TryGetValue(key, out var contenders) && contenders > 1;
+      long fillsBefore;
+      lock (contention)
+        fillsBefore = contention.Fills;
       using var bounded = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
       bounded.CancelAfter(myBudget);
       try
@@ -132,11 +141,18 @@ public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, C
         var lease = await myLimiter.AcquireAsync(key, permitCount: 1, bounded.Token);
         myQueuing.TryRemove(key, out _);
         held = true;
-        return new KeyLock(sameKeyAhead ? KeyLockState.AcquiredAfterWaiting : KeyLockState.Acquired, new Permit(this, key, lease));
+        bool filled;
+        lock (contention)
+          filled = contention.Fills != fillsBefore;
+        return new KeyLock(filled ? KeyLockState.AcquiredAfterWaiting : KeyLockState.Acquired,
+          new Permit(this, key, contention, lease));
       }
       catch (OperationCanceledException) when (!requestAborted.IsCancellationRequested)
       {
-        if (!sameKeyAhead)
+        bool sameKeyHolds;
+        lock (contention)
+          sameKeyHolds = contention.Held;
+        if (!sameKeyHolds)
           return new KeyLock(KeyLockState.Bypass, null, KeyLockBypassReason.OtherKeys);
         if (!followsSelfRedirects)
           return new KeyLock(KeyLockState.Bypass, null, KeyLockBypassReason.SameKey);
@@ -149,32 +165,69 @@ public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, C
     finally
     {
       if (!held)
-        Leave(key);
+        Leave(key, contention);
     }
   }
 
-  private sealed class Permit(KeyLocks<TPartition> owner, string key, RateLimitLease lease) : IDisposable
+  private sealed class Permit : IDisposable
   {
+    private readonly KeyLocks<TPartition> myOwner;
+    private readonly string myKey;
+    private readonly Contention myContention;
+    private readonly RateLimitLease myLease;
     private int myDisposed;
+
+    public Permit(KeyLocks<TPartition> owner, string key, Contention contention, RateLimitLease lease)
+    {
+      myOwner = owner;
+      myKey = key;
+      myContention = contention;
+      myLease = lease;
+      lock (contention)
+        contention.Held = true;
+    }
 
     public void Dispose()
     {
       if (Interlocked.Exchange(ref myDisposed, 1) != 0)
         return;
-      lease.Dispose();
-      owner.Leave(key);
+      // Before the lease goes: the next request for this key may get it at once, and has to see this fill.
+      lock (myContention)
+      {
+        myContention.Held = false;
+        myContention.Fills++;
+      }
+      myLease.Dispose();
+      myOwner.Leave(myKey, myContention);
     }
   }
 
-  private void Leave(string key)
+  private Contention Enter(string key)
   {
     while (true)
     {
-      var n = myContenders[key];
-      if (n == 1 ? myContenders.TryRemove(KeyValuePair.Create(key, 1)) : myContenders.TryUpdate(key, n - 1, n))
-        return;
+      var contention = myContention.GetOrAdd(key, static _ => new Contention());
+      lock (contention)
+      {
+        if (contention.Contenders < 0)
+          continue;
+        contention.Contenders++;
+        return contention;
+      }
     }
   }
+
+  private void Leave(string key, Contention contention)
+  {
+    lock (contention)
+    {
+      if (--contention.Contenders > 0)
+        return;
+      contention.Contenders = -1;
+      myContention.TryRemove(KeyValuePair.Create(key, contention));
+    }
+  }
+
 
   private bool QueuedPastLimit(string key)
   {

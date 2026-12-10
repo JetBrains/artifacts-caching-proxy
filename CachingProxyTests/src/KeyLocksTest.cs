@@ -68,6 +68,40 @@ public class KeyLocksTest
   }
 
   [Fact]
+  public async Task Requests_For_One_Key_Queued_Together_Behind_Another_Key_All_Go_Around_It()
+  {
+    // The incident had seven requests for the one pom. Queued together, each sees the others for its key, but none
+    // of them holds the permit, so none is behind a fill of it.
+    var locks = new KeyLocks<int>(static _ => 0, new CachingProxyConfig { RequestTimeoutSec = 1 }, myTimeProvider);
+    using var holder = await locks.AcquireAsync("a", true, CancellationToken.None);
+    var waiters = await Task.WhenAll(
+      locks.AcquireAsync("b", false, CancellationToken.None).AsTask(),
+      locks.AcquireAsync("b", false, CancellationToken.None).AsTask(),
+      locks.AcquireAsync("b", true, CancellationToken.None).AsTask());
+    Assert.All(waiters, waiter => Assert.Equal(KeyLockBypassReason.OtherKeys, waiter.BypassReason));
+  }
+
+  [Fact]
+  public async Task A_Same_Key_Request_Ahead_That_Gave_Up_Is_No_Fill()
+  {
+    // Only a holder letting go is a fill. A request for the key that was ahead in the queue and left without the
+    // permit stored nothing, so the one behind it fills the key itself.
+    var locks = new KeyLocks<int>(static _ => 0, new CachingProxyConfig { RequestTimeoutSec = 30 }, myTimeProvider);
+    var holder = await locks.AcquireAsync("a", true, CancellationToken.None);
+    using var gaveUp = new CancellationTokenSource();
+    var ahead = locks.AcquireAsync("b", true, gaveUp.Token).AsTask();
+    var behind = locks.AcquireAsync("b", true, CancellationToken.None).AsTask();
+    await Task.Delay(100);
+
+    await gaveUp.CancelAsync();
+    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ahead);
+    holder.Dispose();
+
+    using var lease = await behind;
+    Assert.Equal(KeyLockState.Acquired, lease.State);
+  }
+
+  [Fact]
   public async Task A_Key_Queuing_Past_The_Limit_Survives_A_Sweep_And_Escapes_On_Arrival()
   {
     // The sweep is for keys nobody asks for any more. A key still being asked for keeps the time it started

@@ -134,7 +134,7 @@ public sealed class UpstreamUrlRewrite
   /// <see cref="MaxBodyBytes"/>, unread. A gzip body is decoded, rewritten and encoded again, since that is
   /// how the cache stores it.
   /// </summary>
-  /// <param name="idleReadTimeout">Real time, as in <c>CachingProxy.CopyToTwoStreamsAsync</c>: the body is read
+  /// <param name="idleReadTimeout">Real time, as in <c>UpstreamBody.CopyAsync</c>: the body is read
   /// here, before that loop would have bounded it.</param>
   /// <returns>False for a body past <see cref="MaxBodyBytes"/>: stored as sent, so its links still lead to the
   /// upstream. The caller warns about it.</returns>

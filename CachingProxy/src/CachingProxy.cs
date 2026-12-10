@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
@@ -125,6 +124,14 @@ public class CachingProxy
             return;
           }
           break;
+
+        // A HEAD goes around the lock with no reason: it has no body to store, so it takes the default path.
+        case KeyLockState.Bypass when keyLock.BypassReason != KeyLockBypassReason.None:
+          if (await ServeStoredAsync(context, remoteServer, upstreamUri, cacheKey, rule, variant, StaleCopy.Serve))
+            return;
+          await myRemoteProxy.RelayWithoutStoringAsync(context, cacheKey, remoteServer.CacheDuration, upstreamUri,
+            remoteServer.Auth, rule, remoteServer.Profile);
+          return;
 
         default:
           if (await ServeStoredAsync(context, remoteServer, upstreamUri, cacheKey, rule, variant, StaleCopy.Revalidate))
@@ -339,7 +346,7 @@ public class CachingProxy
       await using (var stream = new FileStream(tempFile, FileMode.CreateNew, FileAccess.Write, FileShare.None, BUFFER_SIZE, FileOptions.Asynchronous))
       {
         await using (var sourceStream = await response.Content.ReadAsStreamAsync(context.RequestAborted))
-          writtenLength = await CopyToTwoStreamsAsync(sourceStream, context.Response.Body, stream, hash, context.RequestAborted);
+          writtenLength = await UpstreamBody.CopyAsync(sourceStream, context.Response.Body, stream, hash, myIdleReadTimeout, context.RequestAborted);
       }
 
       // Counted while copying rather than stat'ed off the finished file: the copy knows the number
@@ -414,7 +421,7 @@ public class CachingProxy
     }
     catch (IncompleteUpstreamBodyException e)
     {
-      // The upstream went silent or died mid-body (see CopyToTwoStreamsAsync). Handled exactly like a
+      // The upstream went silent or died mid-body (see UpstreamBody.CopyAsync). Handled exactly like a
       // Content-Length mismatch, and for the same reason: the head - status and all - was written and
       // partially drained long ago, so there is no error response left to send, and the only honest signal
       // is to abort so the client sees a truncated transfer instead of a body short of its Content-Length.
@@ -516,68 +523,6 @@ public class CachingProxy
       .Any(headerValue => string.Equals(headerValue.Value.Value, "gzip", StringComparison.OrdinalIgnoreCase));
     return acceptsGzip ? ["gzip", null] : [null, "gzip"];
   }
-
-  // Returns the number of bytes copied, so the caller can validate Content-Length without stat'ing.
-  //
-  // Enforces CachingProxyConfig.IdleReadTimeoutSec on the upstream reads: the timer is armed for each read
-  // and disarmed once bytes arrive, so it measures silence rather than total duration and a gigabyte-scale
-  // layer transfers for as long as it keeps making progress. This is the only bound on a body transfer -
-  // see the config comment for why HttpClient.Timeout is not one.
-  //
-  // Both ways the upstream can fail to deliver the body - going silent, or ending it early - surface as
-  // IncompleteUpstreamBodyException, so the caller can tell them from the OperationCanceledException a
-  // departing client raises and from an IOException its own disk writes raise. The writes stay on the
-  // caller's token: a client too slow to drain is Kestrel's to time out (MinResponseDataRate), and counting
-  // that as an upstream stall would blame the wrong side.
-  private async Task<long> CopyToTwoStreamsAsync(Stream source, Stream dest1, FileStream dest2, IncrementalHash? hash,
-    CancellationToken cancellationToken)
-  {
-    using var buffer = MemoryPool<byte>.Shared.Rent(BUFFER_SIZE);
-    var memory = buffer.Memory;
-    using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-    long total = 0;
-    while (true)
-    {
-      int length;
-      idleCts.CancelAfter(myIdleReadTimeout);
-      try
-      {
-        length = await source.ReadAsync(memory, idleCts.Token).ConfigureAwait(false);
-      }
-      catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-      {
-        // Our own token fired while the caller's did not, so this is the idle timer and not a disconnect.
-        throw new IncompleteUpstreamBodyException(
-          $"Upstream sent no data for {myIdleReadTimeout.TotalSeconds:0}s after {total} bytes");
-      }
-      catch (IOException e)
-      {
-        // The upstream ended the body short of its Content-Length, or its connection died. No timer catches
-        // this - the read fails rather than hangs - so it gets the stall's treatment. Caught around the read
-        // alone: the same type comes out of our own cache-file writes, where it means a bad disk and must surface.
-        throw new IncompleteUpstreamBodyException($"Upstream ended the body after {total} bytes: {e.Message}", e);
-      }
-      finally
-      {
-        idleCts.CancelAfter(Timeout.InfiniteTimeSpan);
-      }
-
-      if (length == 0)
-        break;
-
-      await dest1.WriteAsync(memory[..length], cancellationToken).ConfigureAwait(false);
-      await dest2.WriteAsync(memory[..length], cancellationToken).ConfigureAwait(false);
-      hash?.AppendData(memory.Span[..length]);
-      total += length;
-    }
-
-    return total;
-  }
-
-  // The upstream did not deliver the body it promised: it went silent, or it ended early. One type because
-  // the two get one treatment, and its own type so the caller can tell them from a disk failure.
-  private sealed class IncompleteUpstreamBodyException(string message, Exception? innerException = null)
-    : Exception(message, innerException);
 
   public class HealthCheck(CachingProxyConfig config) : IHealthCheck
   {
