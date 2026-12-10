@@ -31,6 +31,24 @@ public class KeyLocksTest
   }
 
   [Fact]
+  public async Task A_Wait_Behind_Only_Other_Keys_Of_The_Partition_Ends_As_A_Free_Permit()
+  {
+    var locks = new KeyLocks<int>(static _ => 0, new CachingProxyConfig { RequestTimeoutSec = 1 }, myTimeProvider);
+    var first = await locks.AcquireAsync("a", CancellationToken.None);
+    var other = locks.AcquireAsync("b", CancellationToken.None).AsTask();
+    var same = locks.AcquireAsync("b", CancellationToken.None).AsTask();
+    await Task.Delay(100);
+    Assert.False(other.IsCompleted);
+
+    first.Dispose();
+    var otherLock = await other;
+    Assert.Equal(KeyLockState.Acquired, otherLock.State);
+    otherLock.Dispose();
+    using var sameLock = await same;
+    Assert.Equal(KeyLockState.AcquiredAfterWaiting, sameLock.State);
+  }
+
+  [Fact]
   public async Task A_Key_Queuing_Past_The_Limit_Survives_A_Sweep_And_Escapes_On_Arrival()
   {
     // The sweep is for keys nobody asks for any more. A key still being asked for keeps the time it started

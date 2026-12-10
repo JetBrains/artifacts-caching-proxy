@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.RateLimiting;
 using System.Threading.Tasks;
@@ -13,9 +14,10 @@ public enum KeyLockState
   Acquired,
 
   /// <summary>
-  /// The permit came after waiting for the request ahead, which has done whatever upstream work there was. What it
-  /// left is the answer: a fresh copy to serve, a copy still stale because it could not revalidate it (serve that
-  /// rather than spend another upstream timeout), or nothing, and then the client asks again.
+  /// The permit came after waiting behind a request for the same key, which has done whatever upstream work there
+  /// was. What it left is the answer: a fresh copy to serve, a copy still stale because it could not revalidate it
+  /// (serve that rather than spend another upstream timeout), or nothing, and then the client asks again. A wait
+  /// behind only other keys of the partition ends in <see cref="Acquired"/>: nobody filled this one.
   /// </summary>
   AcquiredAfterWaiting,
 
@@ -27,11 +29,11 @@ public enum KeyLockState
 }
 
 /// <summary>The outcome of <see cref="KeyLocks{TPartition}.AcquireAsync"/>; disposing it releases the permit, if any.</summary>
-public readonly struct KeyLock(KeyLockState state, RateLimitLease? lease) : IDisposable
+public readonly struct KeyLock(KeyLockState state, IDisposable? permit) : IDisposable
 {
   public KeyLockState State => state;
 
-  public void Dispose() => lease?.Dispose();
+  public void Dispose() => permit?.Dispose();
 }
 
 /// <summary>
@@ -74,33 +76,72 @@ public sealed class KeyLocks<TPartition>(Func<string, TPartition> partitionOf, C
   // escape, the second whether anyone still does.
   private sealed record Queuing(DateTimeOffset Since, DateTimeOffset LastSeen);
 
+  // Requests per key that hold the permit or queue for it. A partition can span many keys (S3 locks a whole
+  // prefix), so this is what tells a wait behind a fill of the same key from a wait behind other keys.
+  private readonly ConcurrentDictionary<string, int> myContenders = new();
+
   /// <summary>The budget is real time, not the domain clock: it is an I/O watchdog.</summary>
   public async ValueTask<KeyLock> AcquireAsync(string key, CancellationToken requestAborted)
   {
-    var free = myLimiter.AttemptAcquire(key);
-    if (free.IsAcquired)
-    {
-      myQueuing.TryRemove(key, out _);
-      return new KeyLock(KeyLockState.Acquired, free);
-    }
-    free.Dispose();
-
-    if (QueuedPastLimit(key))
-      return new KeyLock(KeyLockState.Bypass, null);
-
-    using var bounded = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
-    bounded.CancelAfter(myBudget);
+    var sameKeyAhead = myContenders.AddOrUpdate(key, 1, static (_, n) => n + 1) > 1;
+    var held = false;
     try
     {
-      var lease = await myLimiter.AcquireAsync(key, permitCount: 1, bounded.Token);
-      myQueuing.TryRemove(key, out _);
-      return new KeyLock(KeyLockState.AcquiredAfterWaiting, lease);
+      var free = myLimiter.AttemptAcquire(key);
+      if (free.IsAcquired)
+      {
+        myQueuing.TryRemove(key, out _);
+        held = true;
+        return new KeyLock(KeyLockState.Acquired, new Permit(this, key, free));
+      }
+      free.Dispose();
+
+      if (QueuedPastLimit(key))
+        return new KeyLock(KeyLockState.Bypass, null);
+
+      using var bounded = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
+      bounded.CancelAfter(myBudget);
+      try
+      {
+        var lease = await myLimiter.AcquireAsync(key, permitCount: 1, bounded.Token);
+        myQueuing.TryRemove(key, out _);
+        held = true;
+        return new KeyLock(sameKeyAhead ? KeyLockState.AcquiredAfterWaiting : KeyLockState.Acquired, new Permit(this, key, lease));
+      }
+      catch (OperationCanceledException) when (!requestAborted.IsCancellationRequested)
+      {
+        var now = timeProvider.GetUtcNow();
+        myQueuing.AddOrUpdate(key, static (_, now) => new Queuing(now, now), static (_, queuing, now) => queuing with { LastSeen = now }, now);
+        return new KeyLock(KeyLockState.SendBack, null);
+      }
     }
-    catch (OperationCanceledException) when (!requestAborted.IsCancellationRequested)
+    finally
     {
-      var now = timeProvider.GetUtcNow();
-      myQueuing.AddOrUpdate(key, static (_, now) => new Queuing(now, now), static (_, queuing, now) => queuing with { LastSeen = now }, now);
-      return new KeyLock(KeyLockState.SendBack, null);
+      if (!held)
+        Leave(key);
+    }
+  }
+
+  private sealed class Permit(KeyLocks<TPartition> owner, string key, RateLimitLease lease) : IDisposable
+  {
+    private int myDisposed;
+
+    public void Dispose()
+    {
+      if (Interlocked.Exchange(ref myDisposed, 1) != 0)
+        return;
+      lease.Dispose();
+      owner.Leave(key);
+    }
+  }
+
+  private void Leave(string key)
+  {
+    while (true)
+    {
+      var n = myContenders[key];
+      if (n == 1 ? myContenders.TryRemove(KeyValuePair.Create(key, 1)) : myContenders.TryUpdate(key, n - 1, n))
+        return;
     }
   }
 
