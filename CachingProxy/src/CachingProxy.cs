@@ -29,6 +29,9 @@ public class CachingProxy
   private readonly string myLocalCachePath;
   private readonly TimeSpan myIdleReadTimeout;
 
+  // By the whole key: unlike S3, a disk has no partition to protect, only duplicate fetches of one object.
+  private readonly KeyLocks<string> myKeyLocks;
+
   private const int BUFFER_SIZE = 81920;
 
   public CachingProxy(
@@ -60,6 +63,7 @@ public class CachingProxy
     myIdleReadTimeout = config.IdleReadTimeoutSec > 0
       ? TimeSpan.FromSeconds(config.IdleReadTimeoutSec)
       : Timeout.InfiniteTimeSpan;
+    myKeyLocks = new KeyLocks<string>(static cacheKey => cacheKey, config, timeProvider);
   }
 
   public async Task InvokeAsync(HttpContext context)
@@ -89,31 +93,21 @@ public class CachingProxy
 
     try
     {
-      foreach (var contentEncoding in GetCacheLookupContentEncodings(context))
+      if (await ServeStoredAsync(context, remoteServer, upstreamUri, cacheKey, rule, variant, mayRevalidate: false))
+        return;
+
+      // One request per object fetches it; the others queue here and then serve what it stored, the way
+      // S3CachingMiddleware coalesces. Otherwise a herd that misses the CDN (a query string it keys on and we
+      // drop) fetches the object once per request.
+      using var keyLock = await myKeyLocks.AcquireAsync(cacheKey, context.RequestAborted);
+      if (keyLock == null)
       {
-        var cachedFile = new FileInfo(Path.Combine(myLocalCachePath, upstreamUri.GetFutureCacheFileLocation(contentEncoding, variant)));
-        if (!cachedFile.Exists)
-          continue;
-
-        // Everything needed to replay the stored bytes faithfully — the upstream's head and the date the
-        // window is anchored to — comes from one companion file. Without it there is no media type we
-        // could honestly serve the copy as (guessing one is what makes a registry client reject a
-        // manifest outright), so treat the entry as absent and let the request refetch and rewrite it.
-        if (await ReadMetadataAsync(cachedFile.FullName, context.RequestAborted) is not { } metadata)
-          break;
-
-        // Past its freshness window: revalidate against the upstream before serving (200 replaces,
-        // 304 keeps, 404 deletes, any other error serves the stale copy). With no window the stored
-        // copy is fresh forever.
-        if (rule?.RefreshAfter is { } refreshAfter && UtcNow - metadata.StoredAtUtc > refreshAfter)
-        {
-          await RevalidateAndServeAsync(context, remoteServer, upstreamUri, cacheKey, contentEncoding, cachedFile, metadata, rule, variant);
-          return;
-        }
-
-        await ServeFileAsync(context, cachedFile, metadata, contentEncoding, CachingProxyStatus.HIT, rule);
+        await myRemoteProxy.RedirectToSelfAsync(context, rule);
         return;
       }
+
+      if (await ServeStoredAsync(context, remoteServer, upstreamUri, cacheKey, rule, variant, mayRevalidate: true))
+        return;
 
       using var response = await myRemoteProxy.ProcessAsync(context, cacheKey,
         remoteServer.CacheDuration, upstreamUri, remoteServer.Auth, rule, remoteServer.Profile);
@@ -135,6 +129,41 @@ public class CachingProxy
       // However, if it was cancelled for any other reason, we need to prevent empty responses.
       context.Abort();
     }
+  }
+
+  // False when there is no stored copy to serve, or only one past its freshness window and not
+  // mayRevalidate: revalidating fetches from the upstream too, so it waits for the key lock like a miss.
+  private async Task<bool> ServeStoredAsync(HttpContext context, RemoteServers.RemoteServer remoteServer,
+    Uri upstreamUri, string cacheKey, CachingRule? rule, string? variant, bool mayRevalidate)
+  {
+    foreach (var contentEncoding in GetCacheLookupContentEncodings(context))
+    {
+      var cachedFile = new FileInfo(Path.Combine(myLocalCachePath, upstreamUri.GetFutureCacheFileLocation(contentEncoding, variant)));
+      if (!cachedFile.Exists)
+        continue;
+
+      // Everything needed to replay the stored bytes faithfully — the upstream's head and the date the
+      // window is anchored to — comes from one companion file. Without it there is no media type we
+      // could honestly serve the copy as (guessing one is what makes a registry client reject a
+      // manifest outright), so treat the entry as absent and let the request refetch and rewrite it.
+      if (await ReadMetadataAsync(cachedFile.FullName, context.RequestAborted) is not { } metadata)
+        return false;
+
+      // Past its freshness window: revalidate against the upstream before serving (200 replaces,
+      // 304 keeps, 404 deletes, any other error serves the stale copy). With no window the stored
+      // copy is fresh forever.
+      if (rule?.RefreshAfter is { } refreshAfter && UtcNow - metadata.StoredAtUtc > refreshAfter)
+      {
+        if (!mayRevalidate)
+          return false;
+        await RevalidateAndServeAsync(context, remoteServer, upstreamUri, cacheKey, contentEncoding, cachedFile, metadata, rule, variant);
+        return true;
+      }
+
+      await ServeFileAsync(context, cachedFile, metadata, contentEncoding, CachingProxyStatus.HIT, rule);
+      return true;
+    }
+    return false;
   }
 
   // Replays the stored copy under the upstream's own head: its media type, its validators (so the

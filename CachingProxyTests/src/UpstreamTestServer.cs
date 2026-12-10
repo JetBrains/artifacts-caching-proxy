@@ -101,6 +101,7 @@ public class UpstreamTestServer : IAsyncLifetime
   public volatile int SlowBodyChunks = 20;
   public volatile int SlowBodyChunkDelayMs = 200;
   public const int SlowBodyChunkSize = 1024;
+  public int SlowBodyRequestCount;
 
   // Counts hits on the OCI distribution routes. The manifest-by-tag route is conditional-aware and
   // honours the shared Revalidate behavior, like the npm packument. ManifestAcceptHeaders records the
@@ -264,6 +265,7 @@ public class UpstreamTestServer : IAsyncLifetime
       })
       .MapGet("slow-body.bin", async (req, res, data) =>
       {
+        Interlocked.Increment(ref SlowBodyRequestCount);
         res.ContentType = MediaTypeNames.Application.Octet;
         res.ContentLength = (long)SlowBodyChunks * SlowBodyChunkSize;
 

@@ -259,27 +259,30 @@ public class S3CachingMiddlewareTest(UpstreamTestServer upstreamServer)
     Assert.Equal("chunk1chunk2", Encoding.UTF8.GetString(stored.Body));
   }
 
-  [Fact]
-  public async Task Oci_Request_Queued_Behind_A_Slow_Fetch_Is_Sent_Back_To_Ask_Again()
+  [Theory]
+  [InlineData(true)]
+  [InlineData(false)]
+  public async Task Request_Queued_Behind_A_Slow_Fetch_Is_Sent_Back_To_Ask_Again(bool oci)
   {
-    // Requests for one object queue behind the one fetching it, for its whole fetch and relay, and Docker 29
-    // gives up after 30 s without a response head (MRI-5989). So an OCI request waits at most the head budget for
-    // its turn, then is redirected to itself. Here the body takes ~4 s against a 1 s budget, and whichever request
-    // gets the lease first is the one that completes.
+    // Requests for one object queue behind the one fetching it, for its whole fetch and relay, and nothing goes out
+    // to them meanwhile: Docker 29 gives up after 30 s without a response head (MRI-5989), Gradle after its 30 s
+    // read timeout. So a request waits at most the head budget for its turn, then is redirected to itself. Here the
+    // body takes ~4 s against a 1 s budget, and whichever request gets the lease first is the one that completes.
     upstreamServer.SlowBodyChunks = 8;
     upstreamServer.SlowBodyChunkDelayMs = 500;
     try
     {
-      var server = CreateServer(signedLinks: false, oci: true, requestTimeoutSec: 1);
+      var server = CreateServer(signedLinks: false, oci: oci, requestTimeoutSec: 1);
+      var path = oci ? "/v2/real/slow-body.bin" : "/real/slow-body.bin";
       var responses = await Task.WhenAll(
-        server.CreateRequest("/v2/real/slow-body.bin").GetAsync(),
-        server.CreateRequest("/v2/real/slow-body.bin").GetAsync());
+        server.CreateRequest(path).GetAsync(),
+        server.CreateRequest(path).GetAsync());
 
       var statuses = responses.Select(r => r.Headers.GetValues(CachingProxyConstants.StatusHeader).Single()).Order().ToArray();
       Assert.Equal([nameof(CachingProxyStatus.MISS), nameof(CachingProxyStatus.UPSTREAM_PENDING)], statuses);
 
       var pending = responses.Single(r => r.StatusCode == HttpStatusCode.TemporaryRedirect &&
-                                          r.Headers.Location?.OriginalString == "/v2/real/slow-body.bin");
+                                          r.Headers.Location?.OriginalString == path);
       AssertStatusHeader(pending, CachingProxyStatus.UPSTREAM_PENDING);
       foreach (var response in responses) response.Dispose();
     }
