@@ -845,8 +845,8 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
 
     var result = await Task.WhenAll(response1, response2);
 
-    AssertStatusHeader(result[0], CachingProxyStatus.MISS);
-    AssertStatusHeader(result[1], CachingProxyStatus.MISS);
+    Assert.Equal([nameof(CachingProxyStatus.HIT), nameof(CachingProxyStatus.MISS)],
+      result.Select(r => r.Headers.GetValues(CachingProxyConstants.StatusHeader).Single()).Order());
 
     await AssertGetResponse("/repo1.maven.org/maven2/org/apache/ant/ant-xz/1.10.5/ant-xz-1.10.5.jar", HttpStatusCode.OK,
       (message, bytes) => { AssertStatusHeader(message, CachingProxyStatus.HIT); });
@@ -2249,6 +2249,42 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
   }
 
   [Fact]
+  public async Task Stale_Copy_Is_Revalidated_Once_While_The_Upstream_Fails()
+  {
+    // A failed revalidation caches nothing, so the copy stays stale. A request that waited for it to fail serves
+    // the copy as it is rather than spend another upstream timeout on top of its wait: back to back, the two
+    // would outlast the 30 s a client gives a response head.
+    var server = CreateRefreshAfterServer(TimeSpan.FromMinutes(1));
+    myUpstreamServer.Revalidate = UpstreamTestServer.RevalidateBehavior.Ok;
+    myUpstreamServer.RevalidateContent = "v1";
+    using (var miss = await server.CreateRequest("/real/revalidate.txt").GetAsync())
+      AssertStatusHeader(miss, CachingProxyStatus.MISS);
+
+    myTimeProvider.Advance(TimeSpan.FromMinutes(2));
+    myUpstreamServer.Revalidate = UpstreamTestServer.RevalidateBehavior.Forbidden;
+    myUpstreamServer.RevalidateDelayMs = 500;
+    try
+    {
+      var before = myUpstreamServer.RevalidateRequestCount;
+      var responses = await Task.WhenAll(
+        server.CreateRequest("/real/revalidate.txt").GetAsync(),
+        server.CreateRequest("/real/revalidate.txt").GetAsync());
+
+      Assert.Equal(before + 1, myUpstreamServer.RevalidateRequestCount);
+      foreach (var response in responses)
+      {
+        AssertStatusHeader(response, CachingProxyStatus.STALE);
+        Assert.Equal("v1", await response.Content.ReadAsStringAsync());
+        response.Dispose();
+      }
+    }
+    finally
+    {
+      myUpstreamServer.RevalidateDelayMs = 0;
+    }
+  }
+
+  [Fact]
   public async Task Stale_Upstream_NotModified_Is_Kept_And_Window_Resets()
   {
     var server = CreateRefreshAfterServer(TimeSpan.FromMinutes(1));
@@ -2604,6 +2640,135 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
     finally
     {
       myUpstreamServer.SlowResponseDelayMs = 1500;
+    }
+  }
+
+  [Fact]
+  public async Task Concurrent_Misses_Fetch_The_Object_Once()
+  {
+    // A herd that misses the CDN (a query string it keys on and we drop) used to fetch the object once per
+    // request. ~1 s of body against a 20 s budget: everyone waits for the one fetch and serves its copy.
+    myUpstreamServer.SlowBodyChunks = 5;
+    myUpstreamServer.SlowBodyChunkDelayMs = 200;
+    try
+    {
+      var proxy = CreateTimeoutProxy(requestTimeoutSec: 20, idleReadTimeoutSec: 60);
+      var before = myUpstreamServer.SlowBodyRequestCount;
+
+      var responses = await Task.WhenAll(Enumerable.Range(0, 5)
+        .Select(i => proxy.Server.CreateRequest($"/slow/slow-body.bin?r={i}").GetAsync()));
+
+      Assert.Equal(before + 1, myUpstreamServer.SlowBodyRequestCount);
+      Assert.Equal([nameof(CachingProxyStatus.HIT), nameof(CachingProxyStatus.HIT), nameof(CachingProxyStatus.HIT),
+          nameof(CachingProxyStatus.HIT), nameof(CachingProxyStatus.MISS)],
+        responses.Select(r => r.Headers.GetValues(CachingProxyConstants.StatusHeader).Single()).Order());
+      foreach (var response in responses)
+      {
+        Assert.Equal(UpstreamTestServer.SlowBodyChunkSize * 5, (await response.Content.ReadAsByteArrayAsync()).Length);
+        response.Dispose();
+      }
+    }
+    finally
+    {
+      myUpstreamServer.SlowBodyChunks = 20;
+    }
+  }
+
+  [Fact]
+  public async Task Request_Queued_Behind_A_Slow_Fetch_Is_Sent_Back_To_Ask_Again()
+  {
+    // The leader streams to its own client while it stores, so a waiter has no head to send until the whole body
+    // is in, and Gradle's 30 s read timeout or a load balancer's idle timeout would cut it. ~4 s of body against a
+    // 1 s budget: the waiter is redirected to itself, query and all, and nothing is cached for it.
+    myUpstreamServer.SlowBodyChunks = 8;
+    myUpstreamServer.SlowBodyChunkDelayMs = 500;
+    try
+    {
+      var proxy = CreateTimeoutProxy(requestTimeoutSec: 1, idleReadTimeoutSec: 60);
+      var before = myUpstreamServer.SlowBodyRequestCount;
+
+      var responses = await Task.WhenAll(
+        proxy.Server.CreateRequest("/slow/slow-body.bin?a=1").GetAsync(),
+        proxy.Server.CreateRequest("/slow/slow-body.bin?a=1").GetAsync());
+
+      Assert.Equal(before + 1, myUpstreamServer.SlowBodyRequestCount);
+      Assert.Equal([nameof(CachingProxyStatus.MISS), nameof(CachingProxyStatus.UPSTREAM_PENDING)],
+        responses.Select(r => r.Headers.GetValues(CachingProxyConstants.StatusHeader).Single()).Order());
+      var pending = responses.Single(r => r.StatusCode == HttpStatusCode.TemporaryRedirect);
+      Assert.Equal("/slow/slow-body.bin?a=1", pending.Headers.Location?.OriginalString);
+      Assert.True(pending.Headers.CacheControl?.NoStore);
+      foreach (var response in responses) response.Dispose();
+
+      using var again = await proxy.Server.CreateRequest("/slow/slow-body.bin?a=1").GetAsync();
+      AssertStatusHeader(again, CachingProxyStatus.HIT);
+    }
+    finally
+    {
+      myUpstreamServer.SlowBodyChunks = 20;
+      myUpstreamServer.SlowBodyChunkDelayMs = 200;
+    }
+  }
+
+  [Fact]
+  public async Task Head_Does_Not_Queue_Behind_A_Fill()
+  {
+    // A HEAD stores no body, so it has nothing to wait for: behind a ~4 s fill with a 1 s budget it would be sent
+    // back to ask again, though its answer never depended on the fill.
+    myUpstreamServer.SlowBodyChunks = 8;
+    myUpstreamServer.SlowBodyChunkDelayMs = 500;
+    try
+    {
+      var proxy = CreateTimeoutProxy(requestTimeoutSec: 1, idleReadTimeoutSec: 60);
+      var fill = proxy.Server.CreateRequest("/slow/slow-body.bin").GetAsync();
+      await Task.Delay(200);
+
+      using var head = await proxy.Server.CreateRequest("/slow/slow-body.bin").SendAsync(HttpMethod.Head.Method);
+      Assert.NotEqual(nameof(CachingProxyStatus.UPSTREAM_PENDING), head.Headers.GetValues(CachingProxyConstants.StatusHeader).Single());
+
+      using var filled = await fill;
+      AssertStatusHeader(filled, CachingProxyStatus.MISS);
+    }
+    finally
+    {
+      myUpstreamServer.SlowBodyChunks = 20;
+      myUpstreamServer.SlowBodyChunkDelayMs = 200;
+    }
+  }
+
+  [Fact]
+  public async Task Request_Queued_Past_The_Limit_Fetches_On_Its_Own()
+  {
+    // An upstream that trickles keeps the leader's permit for as long as it trickles, and Docker 26 follows any
+    // number of redirects. So once an object has been queuing for OciPendingUpstreams.Limit, its waiters stop
+    // waiting and fetch it themselves, as they did before there was a lock.
+    myUpstreamServer.SlowBodyChunks = 8;
+    myUpstreamServer.SlowBodyChunkDelayMs = 500;
+    try
+    {
+      var proxy = CreateTimeoutProxy(requestTimeoutSec: 1, idleReadTimeoutSec: 60);
+      var before = myUpstreamServer.SlowBodyRequestCount;
+
+      var leader = proxy.Server.CreateRequest("/slow/slow-body.bin").GetAsync();
+      await Task.Delay(200);
+
+      using (var pending = await proxy.Server.CreateRequest("/slow/slow-body.bin").GetAsync())
+        AssertStatusHeader(pending, CachingProxyStatus.UPSTREAM_PENDING);
+
+      myTimeProvider.Advance(OciPendingUpstreams.Limit);
+
+      using var own = await proxy.Server.CreateRequest("/slow/slow-body.bin").GetAsync();
+      Assert.Equal(HttpStatusCode.OK, own.StatusCode);
+      AssertStatusHeader(own, CachingProxyStatus.MISS);
+      Assert.Equal(UpstreamTestServer.SlowBodyChunkSize * 8, (await own.Content.ReadAsByteArrayAsync()).Length);
+
+      using var led = await leader;
+      AssertStatusHeader(led, CachingProxyStatus.MISS);
+      Assert.Equal(before + 2, myUpstreamServer.SlowBodyRequestCount);
+    }
+    finally
+    {
+      myUpstreamServer.SlowBodyChunks = 20;
+      myUpstreamServer.SlowBodyChunkDelayMs = 200;
     }
   }
 

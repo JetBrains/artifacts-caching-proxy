@@ -64,13 +64,7 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
   // unbounded queue means contenders wait their turn rather than being rejected; the partitioned
   // limiter reclaims idle partitions on its own. The middleware is a singleton (UseMiddleware), so
   // this single instance is shared across all requests for the app's lifetime.
-  private readonly PartitionedRateLimiter<string> myKeyLocks = PartitionedRateLimiter.Create<string, int>(
-    static s3Key => RateLimitPartition.GetConcurrencyLimiter(PrefixPartition(s3Key), static _ => new ConcurrencyLimiterOptions
-    {
-      PermitLimit = 1,
-      QueueLimit = int.MaxValue,
-      QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-    }));
+  private readonly KeyLocks<int> myKeyLocks = new(PrefixPartition, config, timeProvider);
 
   // s3Key is "aa/bb/<lowercase-hex-hash>" (see ManglePath). Fold its two prefix bytes "aa" and "bb"
   // into a 0..65535 partition id so partitioning allocates no per-request substring.
@@ -80,26 +74,6 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
     return (Nibble(s3Key[0]) << 12) | (Nibble(s3Key[1]) << 8) | (Nibble(s3Key[3]) << 4) | Nibble(s3Key[4]);
   }
 
-  // Null for an OCI request still queued after the upstream head budget: Docker 29 and BuildKit give up after 30 s
-  // without a response head, and a request queued behind a cold blob's fill and relay waits far longer. The caller
-  // sends it back to ask again (see OciPendingUpstreams). Other clients wait their turn as before. Real time, not
-  // the domain clock: this is an I/O watchdog.
-  private async ValueTask<RateLimitLease?> AcquireKeyLockAsync(string s3Key, CachingProfile? profile, CancellationToken requestAborted)
-  {
-    if (profile is not { Oci: true } || config.RequestTimeoutSec <= 0)
-      return await myKeyLocks.AcquireAsync(s3Key, permitCount: 1, requestAborted);
-
-    using var bounded = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
-    bounded.CancelAfter(TimeSpan.FromSeconds(config.RequestTimeoutSec));
-    try
-    {
-      return await myKeyLocks.AcquireAsync(s3Key, permitCount: 1, bounded.Token);
-    }
-    catch (OperationCanceledException) when (!requestAborted.IsCancellationRequested)
-    {
-      return null;
-    }
-  }
 
   public async Task InvokeAsync(HttpContext context)
   {
@@ -163,14 +137,13 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
       // against one prefix (S3 SlowDown). Pass the verb-agnostic s3Key (the limiter partitions it down
       // to its "aa/bb" prefix) so a concurrent HEAD and GET share one probe; the only verb-specific
       // outputs (large-object HEAD head, GET redirect) are cheap local work.
-      // The unbounded queue guarantees the permit is granted, so the lease is always acquired - unless an OCI
-      // request runs out of time first.
-      using var keyLock = await AcquireKeyLockAsync(s3Key, remoteServer.Profile, context.RequestAborted);
-      if (keyLock == null)
+      using var keyLock = await myKeyLocks.AcquireAsync(s3Key, context.RequestAborted);
+      if (keyLock.State == KeyLockState.SendBack)
       {
         await remoteProxy.RedirectToSelfAsync(context, rule);
         return;
       }
+      var waited = keyLock.State == KeyLockState.AcquiredAfterWaiting;
 
       // Re-check after acquiring (double-checked locking): a prior leader may have populated the
       // verb-specific head (a large-object redirect or HEAD metadata) while we waited.
@@ -207,7 +180,10 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
         // verdict so the serve-from-probe paths below report REVALIDATED (kept after a 304) or STALE
         // (upstream unreachable) instead of MISS. A 200 re-stores and serves fresh; a 404 deletes it.
         var probeStatus = CachingProxyStatus.MISS;
-        if (rule?.RefreshAfter is { } refreshAfter && IsPastRefreshWindow(s3Object, refreshAfter))
+        var pastRefreshWindow = rule?.RefreshAfter is { } refreshAfter && IsPastRefreshWindow(s3Object, refreshAfter);
+        if (pastRefreshWindow && waited)
+          probeStatus = CachingProxyStatus.STALE;
+        else if (pastRefreshWindow)
         {
           // Only the upstream's own validators, never our "created-at" in place of a missing date. Ours
           // is our clock: a 304 touch moves it past a change the upstream (or a lagging replica of it)
@@ -311,6 +287,11 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
       // redirect is decided below, from a size only the upstream head can tell us, and the head has to
       // match that decision.
       fetchUpstream:
+      if (waited && !RemoteProxy.IsReplayable(await responseCache.GetCachedStatusCode(s3Key, context.RequestAborted), isHead))
+      {
+        await remoteProxy.RedirectToSelfAsync(context, rule);
+        return;
+      }
       linkTimeLeft = null;
       using var response = await remoteProxy.ProcessAsync(context, s3Key, remoteServer.CacheDuration, upstreamUri,
         auth: remoteServer.Auth, rule: rule, profile: remoteServer.Profile, writeBodyHead: false);

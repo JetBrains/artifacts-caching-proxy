@@ -40,11 +40,12 @@ public class UpstreamTestServer : IAsyncLifetime
 
   // Drives the "revalidate.txt" route the freshness/revalidation tests use to script how the upstream
   // answers a conditional revalidation: serve content (200), say unchanged (304), be gone (404) or
-  // fail (500). RevalidateContent is the 200 body; RevalidateRequestCount counts route hits.
-  public enum RevalidateBehavior { Ok, NotModified, NotFound, ServerError }
+  // fail (500, retried; 403, not). RevalidateContent is the 200 body; RevalidateRequestCount counts route hits.
+  public enum RevalidateBehavior { Ok, NotModified, NotFound, ServerError, Forbidden }
   public volatile RevalidateBehavior Revalidate = RevalidateBehavior.Ok;
   public volatile string RevalidateContent = "v1";
   public int RevalidateRequestCount;
+  public volatile int RevalidateDelayMs;
 
   // Raw Last-Modified header (RFC-1123) the revalidate route reports, or null to send none. Kept as a
   // string so it can be volatile like the knobs above. Tests set it to a date far in the past to check
@@ -101,6 +102,7 @@ public class UpstreamTestServer : IAsyncLifetime
   public volatile int SlowBodyChunks = 20;
   public volatile int SlowBodyChunkDelayMs = 200;
   public const int SlowBodyChunkSize = 1024;
+  public int SlowBodyRequestCount;
 
   // Counts hits on the OCI distribution routes. The manifest-by-tag route is conditional-aware and
   // honours the shared Revalidate behavior, like the npm packument. ManifestAcceptHeaders records the
@@ -264,6 +266,7 @@ public class UpstreamTestServer : IAsyncLifetime
       })
       .MapGet("slow-body.bin", async (req, res, data) =>
       {
+        Interlocked.Increment(ref SlowBodyRequestCount);
         res.ContentType = MediaTypeNames.Application.Octet;
         res.ContentLength = (long)SlowBodyChunks * SlowBodyChunkSize;
 
@@ -373,7 +376,7 @@ public class UpstreamTestServer : IAsyncLifetime
         res.ContentLength = 1024;
         return res.WriteAsync("not too much");
       })
-      .MapGet("revalidate.txt", (req, res, data) =>
+      .MapGet("revalidate.txt", async (req, res, data) =>
       {
         Interlocked.Increment(ref RevalidateRequestCount);
         RevalidateIfNoneMatch = req.Headers.IfNoneMatch.ToString() is { Length: > 0 } ifNoneMatch ? ifNoneMatch : null;
@@ -382,19 +385,27 @@ public class UpstreamTestServer : IAsyncLifetime
           res.Headers.LastModified = lastModified;
         if (RevalidateETag is { } etag)
           res.Headers.ETag = etag;
+        if (RevalidateDelayMs > 0)
+          await Task.Delay(RevalidateDelayMs, req.HttpContext.RequestAborted);
         switch (Revalidate)
         {
           case RevalidateBehavior.NotModified:
             res.StatusCode = StatusCodes.Status304NotModified;
-            return Task.CompletedTask;
+            return;
           case RevalidateBehavior.NotFound:
             res.StatusCode = StatusCodes.Status404NotFound;
-            return res.WriteAsync("gone");
+            await res.WriteAsync("gone");
+            return;
           case RevalidateBehavior.ServerError:
             res.StatusCode = StatusCodes.Status500InternalServerError;
-            return res.WriteAsync("boom");
+            await res.WriteAsync("boom");
+            return;
+          case RevalidateBehavior.Forbidden:
+            res.StatusCode = StatusCodes.Status403Forbidden;
+            return;
           default:
-            return res.WriteSizedAsync(RevalidateContent);
+            await res.WriteSizedAsync(RevalidateContent);
+            return;
         }
       })
       .MapGet("group/artifact/maven-metadata.xml", (req, res, data) =>
