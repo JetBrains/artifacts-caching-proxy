@@ -40,6 +40,9 @@ public sealed class ContentStoreMigration(
   /// <summary>Called after the last check and before the share. Public for tests, which land a concurrent store here.</summary>
   public Action<string>? BeforeShare { get; init; }
 
+  /// <summary>Called after the metadata check and before the digest is recorded. Public for tests, like <see cref="BeforeShare"/>.</summary>
+  public Action<string>? BeforeRecord { get; init; }
+
   protected override async Task ExecuteAsync(CancellationToken stoppingToken)
   {
     if (!store.IsEnabled || !config.ContentStore.MigrateExisting)
@@ -160,11 +163,14 @@ public sealed class ContentStoreMigration(
       BeforeShare?.Invoke(path);
 
       Outcome outcome;
+      // The file the entry's name should end up on, for the check after the digest is recorded.
+      string? recorded = null;
       switch (store.Share(snapshotPath, digest, length, aliasPath, lastAccess, ContentStore.ShareSource.Migration))
       {
         case ContentStore.ShareOutcome.Stored:
           // The cache file itself is now the store's copy, unless a store replaced it meanwhile, which also
           // replaced the metadata checked below.
+          recorded = HardLink.GetIdentity(snapshotPath);
           outcome = Outcome.Stored;
           break;
 
@@ -172,6 +178,7 @@ public sealed class ContentStoreMigration(
           if (!Unchanged())
             return Outcome.Changed;
 
+          recorded = HardLink.GetIdentity(aliasPath);
           File.Move(aliasPath, path, overwrite: true);
 
           // Changed between the check and the rename: the body just replaced may have been the newer one,
@@ -192,8 +199,20 @@ public sealed class ContentStoreMigration(
 
       // Recorded only if nothing rewrote the metadata meanwhile; if something did, the file is still linked
       // and the next pass simply hashes it again.
-      if (ReadText(metadataPath) == metadataText)
-        CacheFileProvider.WriteMetadataAsync(path, (metadata with { Sha256 = digest }).Format()).GetAwaiter().GetResult();
+      if (ReadText(metadataPath) != metadataText)
+        return outcome;
+
+      BeforeRecord?.Invoke(path);
+      CacheFileProvider.WriteMetadataAsync(path, (metadata with { Sha256 = digest }).Format()).GetAwaiter().GetResult();
+
+      // A store that landed between that check and this write has had its head replaced by ours, over a body that
+      // is not the one we hashed. Drop the entry rather than leave it under a head that does not describe it.
+      if (HardLink.GetIdentity(path) != recorded)
+      {
+        File.Delete(path);
+        File.Delete(metadataPath);
+        return Outcome.Changed;
+      }
       return outcome;
     }
     finally
