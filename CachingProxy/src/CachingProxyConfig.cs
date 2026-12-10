@@ -55,18 +55,6 @@ public class CachingProxyConfig
     // the files but held ~0.5% of the duplicated bytes, while every shared body costs a second name under
     // cas/ that cleanup has to walk. 0 shares every non-empty body; an empty one is never shared.
     public long MinSizeBytes { get; init; } = 64 * 1024;
-
-    // Bodies stored before deduplication was on are only shared once something hashes them. The migration
-    // does that once per process start, in the background, for every unshared body of at least MinSizeBytes.
-    public bool MigrateExisting { get; init; } = true;
-
-    // How long after start the migration begins. Long enough for a rolling deploy to finish first, so it
-    // does not compete for the disk with the instance the new one replaces.
-    public TimeSpan MigrationDelay { get; init; } = TimeSpan.FromMinutes(10);
-
-    // Read budget of the migration's hashing, so it cannot starve serving on a volume with a throughput
-    // cap (an EBS gp3 volume's baseline is 125 MB/s). 0 removes the limit.
-    public long MigrationBytesPerSecond { get; init; } = 64L * 1024 * 1024;
   }
 
   public record RedisConfig(string? ConnectionString = null)

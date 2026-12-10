@@ -57,59 +57,41 @@ internal static class HardLink
 
   /// <summary>
   /// How many names <paramref name="path"/> has, or null where that cannot be read - a missing file, or a
-  /// platform or C library without the call.
+  /// platform or C library without the call. Read through a fixed-layout record on each platform, so no
+  /// per-architecture struct is declared: <c>statx</c> on Linux (one layout on every architecture),
+  /// <c>stat</c> on macOS (64-bit-inode layout), <c>GetFileInformationByHandle</c> on Windows.
   /// </summary>
-  public static uint? GetLinkCount(string path) => Stat(path)?.LinkCount;
-
-  /// <summary>
-  /// What two names of one file share and names of different files never do - device and inode, or volume and file
-  /// index on Windows - or null where that cannot be read, like <see cref="GetLinkCount"/>.
-  /// </summary>
-  public static string? GetIdentity(string path) => Stat(path)?.Identity;
-
-  private readonly record struct FileStat(uint LinkCount, string Identity);
-
-  // Read through a fixed-layout record on each platform, so no per-architecture struct is declared: statx on Linux
-  // (one layout on every architecture), stat on macOS (64-bit-inode layout), GetFileInformationByHandle on Windows.
-  private static FileStat? Stat(string path)
+  public static uint? GetLinkCount(string path)
   {
     try
     {
       if (OperatingSystem.IsLinux())
       {
-        // struct statx is 256 bytes: stx_nlink is the __u32 at offset 16, stx_ino the __u64 at 32, and
-        // stx_dev_major and stx_dev_minor the __u32s at 136 and 140.
+        // struct statx is 256 bytes; stx_nlink is the __u32 at offset 16.
         var buffer = new byte[256];
-        if (statx(AT_FDCWD, path, 0, STATX_NLINK | STATX_INO, buffer) != 0)
-          return null;
-        return new FileStat(BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(16)),
-          $"{BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(136))}:{BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(140))}:{BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(32))}");
+        return statx(AT_FDCWD, path, 0, STATX_NLINK, buffer) == 0
+          ? BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(16))
+          : null;
       }
 
       if (OperatingSystem.IsMacOS())
       {
-        // struct stat (64-bit inodes) is 144 bytes: st_dev is the int32 at offset 0, st_nlink the uint16 at 6 and
-        // st_ino the uint64 at 8.
+        // struct stat (64-bit inodes) is 144 bytes; st_nlink is the uint16 at offset 6.
         var buffer = new byte[256];
         var result = RuntimeInformation.ProcessArchitecture == Architecture.X64
           ? stat_inode64(path, buffer)
           : stat(path, buffer);
-        if (result != 0)
-          return null;
-        return new FileStat(BinaryPrimitives.ReadUInt16LittleEndian(buffer.AsSpan(6)),
-          $"{BinaryPrimitives.ReadInt32LittleEndian(buffer)}:{BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(8))}");
+        return result == 0 ? BinaryPrimitives.ReadUInt16LittleEndian(buffer.AsSpan(6)) : null;
       }
 
       if (OperatingSystem.IsWindows())
       {
-        // BY_HANDLE_FILE_INFORMATION is 52 bytes: dwVolumeSerialNumber is the DWORD at offset 28, nNumberOfLinks
-        // the one at 40, and nFileIndexHigh and nFileIndexLow the ones at 44 and 48.
+        // BY_HANDLE_FILE_INFORMATION is 52 bytes; nNumberOfLinks is the DWORD at offset 40.
         using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var buffer = new byte[52];
-        if (!GetFileInformationByHandle(handle, buffer))
-          return null;
-        return new FileStat(BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(40)),
-          $"{BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(28))}:{BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(44))}:{BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(48))}");
+        return GetFileInformationByHandle(handle, buffer)
+          ? BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(40))
+          : null;
       }
     }
     catch (Exception e) when (e is IOException or UnauthorizedAccessException or DllNotFoundException or EntryPointNotFoundException)
@@ -121,7 +103,6 @@ internal static class HardLink
 
   private const int AT_FDCWD = -100;
   private const uint STATX_NLINK = 0x4;
-  private const uint STATX_INO = 0x100;
 
   [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
   private static extern int statx(int dirFd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask,

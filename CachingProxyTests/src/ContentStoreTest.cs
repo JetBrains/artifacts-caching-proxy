@@ -26,7 +26,7 @@ namespace JetBrains.CachingProxy.Tests;
 
 /// <summary>
 /// The content store: links on a real volume of each OS the tests run on, the proxy's store path sharing bodies
-/// across URLs, the migration of bodies stored before it, and cleanup counting a shared body once.
+/// across URLs, and cleanup counting a shared body once.
 /// </summary>
 public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstreamServer)
   : IClassFixture<UpstreamTestServer>, IAsyncLifetime
@@ -54,7 +54,7 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     Assert.False(store.IsEnabled);
     Assert.False(store.ShouldShare(1L << 30));
     Assert.Equal(ContentStore.ShareOutcome.Unshared,
-      store.Share(file, Sha256(File.ReadAllBytes(file)), 100, file + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+      store.Share(file, Sha256(File.ReadAllBytes(file)), 100, file + ".alias", DateTime.UtcNow));
     Assert.False(Directory.Exists(store.Root) && Directory.EnumerateFileSystemEntries(store.Root).Any());
   }
 
@@ -79,13 +79,13 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var blob = ContentStore.GetBlobPath(config.LocalCachePath, digest);
 
     Assert.Equal(ContentStore.ShareOutcome.Stored,
-      store.Share(first, digest, 1000, first + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+      store.Share(first, digest, 1000, first + ".alias", DateTime.UtcNow));
     Assert.True(AreLinked(first, blob));
     Assert.False(File.Exists(first + ".alias"));
 
     var alias = second + ".alias";
     Assert.Equal(ContentStore.ShareOutcome.Reused,
-      store.Share(second, digest, 1000, alias, DateTime.UtcNow, ContentStore.ShareSource.Store));
+      store.Share(second, digest, 1000, alias, DateTime.UtcNow));
     Assert.True(AreLinked(alias, blob));
     // The caller's own copy is untouched: renaming the alias over the cache file and deleting it is the caller's.
     Assert.False(AreLinked(second, blob));
@@ -103,7 +103,7 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     File.WriteAllBytes(blob, new byte[10]);
 
     var alias = file + ".alias";
-    Assert.Equal(ContentStore.ShareOutcome.Unshared, store.Share(file, digest, 1000, alias, DateTime.UtcNow, ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Unshared, store.Share(file, digest, 1000, alias, DateTime.UtcNow));
     Assert.False(File.Exists(alias));
     Assert.Equal(10, new FileInfo(blob).Length);
   }
@@ -168,167 +168,25 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
   }
 
   [Fact]
-  public void Migration_Shares_Bodies_Stored_Before_The_Store()
-  {
-    var config = NewConfig(minSizeBytes: 64);
-    var store = NewStore(config);
-    var body = RandomNumberGenerator.GetBytes(500);
-    var storedAt = DateTime.UtcNow - TimeSpan.FromDays(1);
-    var first = StoreEntry(config, "first", body, new CacheEntryMetadata(storedAt, "application/java-archive"));
-    var second = StoreEntry(config, "second", body, new CacheEntryMetadata(storedAt, "application/octet-stream"));
-    var rewritten = StoreEntry(config, "rewritten", body, new CacheEntryMetadata(storedAt, RewrittenETag: "\"rw-1\""));
-    var small = StoreEntry(config, "small", body[..10], new CacheEntryMetadata(storedAt));
-    var lastAccess = DateTime.UtcNow - TimeSpan.FromDays(3);
-    File.SetLastAccessTimeUtc(first, lastAccess);
-    File.SetLastAccessTimeUtc(second, lastAccess);
-
-    var migration = NewMigration(config, store);
-    var summary = migration.MigrateAll(CancellationToken.None);
-
-    Assert.Equal(new ContentStoreMigration.Summary(Stored: 1, Reused: 1, Unshared: 0, Changed: 0, HashedBytes: 1000), summary);
-
-    // Hashing is not a client's read. Not asserted on macOS, where an indexer reads newly written files on its
-    // own and moves the time regardless (the same reason the cleanup tests that set it are unreliable there).
-    if (!OperatingSystem.IsMacOS())
-      Assert.InRange(File.GetLastAccessTimeUtc(first), lastAccess - TimeSpan.FromSeconds(1), lastAccess + TimeSpan.FromSeconds(1));
-
-    var blob = ContentStore.GetBlobPath(config.LocalCachePath, Sha256(body));
-    Assert.True(AreLinked(first, blob));
-    Assert.True(AreLinked(second, blob));
-    // Each URL keeps its own head; only the digest is added.
-    Assert.Equal(new CacheEntryMetadata(storedAt, "application/java-archive", Sha256: Sha256(body)), ReadMetadata(first));
-    Assert.Equal(new CacheEntryMetadata(storedAt, "application/octet-stream", Sha256: Sha256(body)), ReadMetadata(second));
-    Assert.False(AreLinked(rewritten, blob));
-    Assert.Null(ReadMetadata(rewritten).Sha256);
-    Assert.Null(ReadMetadata(small).Sha256);
-
-    // A second pass finds nothing left to do, and reads nothing to find that out.
-    Assert.Equal(default(ContentStoreMigration.Summary), migration.MigrateAll(CancellationToken.None));
-  }
-
-  [Theory]
-  [InlineData(1)] // the first entry recorded, stored as the copy of its digest
-  [InlineData(2)] // its twin, replaced by a link to that copy
-  public void Migration_Drops_An_Entry_Whose_Store_Landed_Before_The_Digest_Was_Recorded(int landOnRecord)
-  {
-    // The digest is recorded after a check that the metadata is still the one read, by a rename that cannot be
-    // conditional on it. A store landing in between has its head replaced by the migration's, over a body the
-    // migration never hashed: the entry has to go, or that body is served under the validators of the old one.
-    var config = NewConfig(minSizeBytes: 64);
-    var store = NewStore(config);
-    var oldBody = RandomNumberGenerator.GetBytes(500);
-    var newBody = RandomNumberGenerator.GetBytes(500);
-    var storedAt = DateTime.UtcNow - TimeSpan.FromDays(1);
-    var first = StoreEntry(config, "first", oldBody, new CacheEntryMetadata(storedAt, "application/java-archive"));
-    var second = StoreEntry(config, "second", oldBody, new CacheEntryMetadata(storedAt, "application/java-archive"));
-    var newMetadata = new CacheEntryMetadata(storedAt + TimeSpan.FromHours(1), "application/java-archive");
-
-    string? landed = null;
-    var records = 0;
-    var migration = new ContentStoreMigration(new FakeTimeProvider(DateTimeOffset.UtcNow), config, store, NewMetrics(config),
-      NullLogger<ContentStoreMigration>.Instance)
-    {
-      BeforeRecord = path =>
-      {
-        if (++records != landOnRecord)
-          return;
-        landed = path;
-        LandAStore(path, newBody, newMetadata);
-      },
-    };
-    var summary = migration.MigrateAll(CancellationToken.None);
-
-    Assert.NotNull(landed);
-    Assert.Equal(1, summary.Changed);
-    Assert.False(File.Exists(landed));
-    Assert.False(File.Exists(CacheFileProvider.GetMetadataPath(landed)));
-
-    var kept = landed == first ? second : first;
-    Assert.Equal(oldBody, File.ReadAllBytes(kept));
-    Assert.Equal(Sha256(oldBody), ReadMetadata(kept).Sha256);
-    Assert.Equal(oldBody, File.ReadAllBytes(ContentStore.GetBlobPath(config.LocalCachePath, Sha256(oldBody))));
-  }
-
-  [Fact]
-  public void Migration_Leaves_Entries_Alone_Where_File_Identities_Cannot_Be_Read()
-  {
-    // The check after the digest is recorded compares file identities; without them it would pass whatever landed.
-    var config = NewConfig(minSizeBytes: 64);
-    var store = NewStore(config);
-    var body = RandomNumberGenerator.GetBytes(500);
-    var metadata = new CacheEntryMetadata(DateTime.UtcNow - TimeSpan.FromDays(1), "application/java-archive");
-    var entry = StoreEntry(config, "entry", body, metadata);
-
-    var migration = new ContentStoreMigration(new FakeTimeProvider(DateTimeOffset.UtcNow), config, store, NewMetrics(config),
-      NullLogger<ContentStoreMigration>.Instance)
-    {
-      GetIdentity = _ => null,
-    };
-
-    Assert.Equal(default(ContentStoreMigration.Summary), migration.MigrateAll(CancellationToken.None));
-    Assert.Equal(body, File.ReadAllBytes(entry));
-    Assert.Equal(metadata, ReadMetadata(entry));
-  }
-
-  // What CachingProxy.DownloadToDiskAsync does: the old head goes, a whole new file is renamed into place, then its
-  // own head is written.
-  private static void LandAStore(string path, byte[] body, CacheEntryMetadata metadata)
-  {
-    var tempPath = path + ".tmp.test";
-    File.WriteAllBytes(tempPath, body);
-    File.Delete(CacheFileProvider.GetMetadataPath(path));
-    File.Move(tempPath, path, overwrite: true);
-    File.WriteAllText(CacheFileProvider.GetMetadataPath(path), metadata.Format());
-  }
-
-  [Fact]
-  public void Migration_Never_Stores_A_Body_That_Replaced_The_One_It_Hashed()
-  {
-    // A store can rename a newer body onto the entry after the migration's last check. Sharing the path then would
-    // put that body in the store under the digest of the one hashed, and every URL reusing the digest would serve it.
-    var config = NewConfig(minSizeBytes: 64);
-    var store = NewStore(config);
-    var oldBody = RandomNumberGenerator.GetBytes(500);
-    var newBody = RandomNumberGenerator.GetBytes(500);
-    var storedAt = DateTime.UtcNow - TimeSpan.FromDays(1);
-    var entry = StoreEntry(config, "entry", oldBody, new CacheEntryMetadata(storedAt, "application/java-archive"));
-    var newMetadata = new CacheEntryMetadata(storedAt + TimeSpan.FromHours(1), "application/java-archive");
-
-    var migration = new ContentStoreMigration(new FakeTimeProvider(DateTimeOffset.UtcNow), config, store, NewMetrics(config),
-      NullLogger<ContentStoreMigration>.Instance)
-    {
-      BeforeShare = path => LandAStore(path, newBody, newMetadata),
-    };
-    migration.MigrateAll(CancellationToken.None);
-
-    var blob = ContentStore.GetBlobPath(config.LocalCachePath, Sha256(oldBody));
-    Assert.Equal(oldBody, File.ReadAllBytes(blob));
-    Assert.False(File.Exists(ContentStore.GetBlobPath(config.LocalCachePath, Sha256(newBody))));
-    Assert.Equal(newBody, File.ReadAllBytes(entry));
-    Assert.Equal(newMetadata, ReadMetadata(entry));
-    Assert.Empty(Directory.EnumerateFiles(config.LocalCachePath, "*.tmp.*", SearchOption.AllDirectories));
-  }
-
-  [Fact]
-  public void Migration_Keeps_The_Newer_Last_Access_Of_Two_Twins()
+  public void A_Reused_Copy_Keeps_The_Later_Last_Access()
   {
     var config = NewConfig();
     var store = NewStore(config);
     var body = RandomNumberGenerator.GetBytes(500);
-    var storedAt = DateTime.UtcNow - TimeSpan.FromDays(10);
-    var recent = StoreEntry(config, "recent", body, new CacheEntryMetadata(storedAt));
-    var idle = StoreEntry(config, "idle", body, new CacheEntryMetadata(storedAt));
+    var digest = Sha256(body);
+    var idleAccess = DateTime.UtcNow - TimeSpan.FromDays(6.9);
+    var idle = StoreEntry(config, "idle", body, new CacheEntryMetadata(DateTime.UtcNow));
+    File.SetLastAccessTimeUtc(idle, idleAccess);
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(idle, digest, 500, idle + ".alias", idleAccess));
+
     var recentAccess = DateTime.UtcNow - TimeSpan.FromHours(1);
-    File.SetLastAccessTimeUtc(recent, recentAccess);
-    File.SetLastAccessTimeUtc(idle, DateTime.UtcNow - TimeSpan.FromDays(6.9));
+    var recent = StoreEntry(config, "recent", body, new CacheEntryMetadata(DateTime.UtcNow));
+    Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(recent, digest, 500, recent + ".alias", recentAccess));
+    File.Move(recent + ".alias", recent, overwrite: true);
 
-    var summary = NewMigration(config, store).MigrateAll(CancellationToken.None);
-
-    Assert.Equal(1, summary.Stored);
-    Assert.Equal(1, summary.Reused);
-    // Whichever twin the walk met first became the copy, the two names now share one last-access time, and it
-    // must be the recent one: the idle twin's would have cleanup evict a URL read an hour ago. Not asserted on
-    // macOS, where an indexer reading newly written files moves the time on its own.
+    // The two names now share one last-access time, and it must be the recent one: the idle copy's would have
+    // cleanup evict a URL read an hour ago. Not asserted on macOS, where an indexer reading newly written files
+    // moves the time on its own.
     if (!OperatingSystem.IsMacOS())
     {
       Assert.InRange(File.GetLastAccessTimeUtc(recent), recentAccess - TimeSpan.FromSeconds(1), recentAccess + TimeSpan.FromSeconds(1));
@@ -345,7 +203,7 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var file = WriteFile(config, "body.bin", 1000);
     var digest = Sha256(File.ReadAllBytes(file));
     var blob = ContentStore.GetBlobPath(config.LocalCachePath, digest);
-    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(file, digest, 1000, file + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(file, digest, 1000, file + ".alias", DateTime.UtcNow));
 
     // Reads the platform's link count: statx on Linux, stat on macOS, GetFileInformationByHandle on Windows.
     Assert.False(ContentStore.IsUnreferenced(blob));
@@ -358,27 +216,6 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
   }
 
   [Fact]
-  public void Migration_Skips_Files_That_Are_Not_Cache_Entries()
-  {
-    var config = NewConfig(minSizeBytes: 1);
-    var store = NewStore(config);
-    var body = RandomNumberGenerator.GetBytes(100);
-    var entry = StoreEntry(config, "entry", body, new CacheEntryMetadata(DateTime.UtcNow));
-    // An in-flight download, and something else living in the cache directory.
-    File.WriteAllBytes(entry + ".tmp." + Guid.NewGuid(), body);
-    File.WriteAllText(CacheFileProvider.GetMetadataPath(entry + ".tmp.x"), new CacheEntryMetadata(DateTime.UtcNow).Format());
-    var keyRing = Path.Combine(config.LocalCachePath, ".dataprotection-keys", "key-1.xml");
-    Directory.CreateDirectory(Path.GetDirectoryName(keyRing)!);
-    File.WriteAllBytes(keyRing, body);
-
-    var summary = NewMigration(config, store).MigrateAll(CancellationToken.None);
-
-    Assert.Equal(1, summary.Stored);
-    Assert.Equal(100, summary.HashedBytes);
-    Assert.Equal(new[] { ContentStore.GetBlobPath(config.LocalCachePath, Sha256(body)) }, StoreFiles(config));
-  }
-
-  [Fact]
   public async Task Cleanup_Counts_A_Shared_Body_Once()
   {
     var config = NewConfig(cleanupInterval: "* * * * *");
@@ -388,8 +225,8 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var now = DateTime.UtcNow;
     var first = StoreEntry(config, "first", body, new CacheEntryMetadata(now, Sha256: digest));
     var second = StoreEntry(config, "second", body, new CacheEntryMetadata(now, Sha256: digest));
-    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(first, digest, 1000, first + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
-    Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(second, digest, 1000, second + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(first, digest, 1000, first + ".alias", DateTime.UtcNow));
+    Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(second, digest, 1000, second + ".alias", DateTime.UtcNow));
     File.Move(second + ".alias", second, overwrite: true);
     var metadataBytes = new FileInfo(CacheFileProvider.GetMetadataPath(first)).Length +
                         new FileInfo(CacheFileProvider.GetMetadataPath(second)).Length;
@@ -409,15 +246,15 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var store = NewStore(config);
     var body = RandomNumberGenerator.GetBytes(1000);
     var digest = Sha256(body);
-    // Linked, but with metadata that does not record the digest yet: what a walk sees of the bodies a migration
-    // shares while it runs, which writes the digest only after the link. The savings must not wait for it.
+    // Linked, but with metadata that does not record the digest yet: what a walk sees of a body a store has
+    // linked and not yet recorded, since the digest is written only after the link. The savings must not wait for it.
     var entries = new[] { "first", "second", "third" }
       .Select(key => StoreEntry(config, key, body, new CacheEntryMetadata(DateTime.UtcNow)))
       .ToArray();
-    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(entries[0], digest, 1000, entries[0] + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(entries[0], digest, 1000, entries[0] + ".alias", DateTime.UtcNow));
     foreach (var entry in entries.Skip(1))
     {
-      Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(entry, digest, 1000, entry + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+      Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(entry, digest, 1000, entry + ".alias", DateTime.UtcNow));
       File.Move(entry + ".alias", entry, overwrite: true);
     }
     var metadataBytes = entries.Sum(static e => new FileInfo(CacheFileProvider.GetMetadataPath(e)).Length);
@@ -440,8 +277,8 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var expiring = StoreEntry(config, "expiring", body,
       new CacheEntryMetadata(now - TimeSpan.FromDays(5), Retention: RetentionPolicy.ThreeDays, Sha256: digest));
     var kept = StoreEntry(config, "kept", body, new CacheEntryMetadata(now - TimeSpan.FromDays(5), Sha256: digest));
-    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(expiring, digest, 1000, expiring + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
-    Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(kept, digest, 1000, kept + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(expiring, digest, 1000, expiring + ".alias", DateTime.UtcNow));
+    Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(kept, digest, 1000, kept + ".alias", DateTime.UtcNow));
     File.Move(kept + ".alias", kept, overwrite: true);
     // Written long ago, which is what lets retention look at the metadata at all; the names share it.
     File.SetLastWriteTimeUtc(kept, now - TimeSpan.FromDays(30));
@@ -468,7 +305,7 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var now = DateTime.UtcNow;
     var expiring = StoreEntry(config, "expiring", body,
       new CacheEntryMetadata(now - TimeSpan.FromDays(5), Retention: RetentionPolicy.ThreeDays, Sha256: digest));
-    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(expiring, digest, 1000, expiring + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(expiring, digest, 1000, expiring + ".alias", DateTime.UtcNow));
     File.SetLastWriteTimeUtc(expiring, now - TimeSpan.FromDays(30));
     var blob = ContentStore.GetBlobPath(config.LocalCachePath, digest);
 
@@ -496,10 +333,10 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     var kept = new[] { "kept-1", "kept-2" }
       .Select(key => StoreEntry(config, key, body, new CacheEntryMetadata(now - TimeSpan.FromDays(5), Sha256: digest)))
       .ToArray();
-    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(expiring, digest, 1000, expiring + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+    Assert.Equal(ContentStore.ShareOutcome.Stored, store.Share(expiring, digest, 1000, expiring + ".alias", DateTime.UtcNow));
     foreach (var entry in kept)
     {
-      Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(entry, digest, 1000, entry + ".alias", DateTime.UtcNow, ContentStore.ShareSource.Store));
+      Assert.Equal(ContentStore.ShareOutcome.Reused, store.Share(entry, digest, 1000, entry + ".alias", DateTime.UtcNow));
       File.Move(entry + ".alias", entry, overwrite: true);
     }
     File.SetLastWriteTimeUtc(expiring, now - TimeSpan.FromDays(30));
@@ -516,13 +353,12 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
 
   private static long LengthIfAny(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
 
-  // The instruments the store and the migration declare, as the README documents them for Prometheus.
+  // The instruments the store declares, as the README documents them for Prometheus.
   private static readonly (string Instrument, string? Unit, string Exposed)[] ourDedupInstruments =
   [
     ("local_cache_dedup_enabled", "", "local_cache_dedup_enabled"),
     ("local_cache_dedup_shares", null, "local_cache_dedup_shares_total"),
     ("local_cache_dedup_reused_bytes", "bytes", "local_cache_dedup_reused_bytes_total"),
-    ("local_cache_dedup_migration_hashed_bytes", "bytes", "local_cache_dedup_migration_hashed_bytes_total"),
   ];
 
   [Fact]
@@ -541,8 +377,7 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     };
     listener.Start();
 
-    var store = new ContentStore(config, metrics, NullLogger<ContentStore>.Instance);
-    _ = new ContentStoreMigration(new FakeTimeProvider(), config, store, metrics, NullLogger<ContentStoreMigration>.Instance);
+    _ = new ContentStore(config, metrics, NullLogger<ContentStore>.Instance);
 
     Assert.Equal(
       ourDedupInstruments.Select(static i => (i.Instrument, string.IsNullOrEmpty(i.Unit) ? null : i.Unit)).Order(),
@@ -683,9 +518,6 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
       {
         Enabled = enabled,
         MinSizeBytes = minSizeBytes,
-        // Tests drive the migration themselves.
-        MigrateExisting = false,
-        MigrationBytesPerSecond = 0,
       },
     };
   }
@@ -699,9 +531,6 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
 
   private static ContentStore NewStore(CachingProxyConfig config) =>
     new(config, NewMetrics(config), NullLogger<ContentStore>.Instance);
-
-  private static ContentStoreMigration NewMigration(CachingProxyConfig config, ContentStore store) =>
-    new(new FakeTimeProvider(DateTimeOffset.UtcNow), config, store, NewMetrics(config), NullLogger<ContentStoreMigration>.Instance);
 
   private static string WriteFile(CachingProxyConfig config, string name, int length)
   {

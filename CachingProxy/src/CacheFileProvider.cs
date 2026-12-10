@@ -111,7 +111,7 @@ public sealed record CacheEntryMetadata(
       else if (Is(name, RewrittenETagField)) rewrittenETag = value;
       // An unknown value reads as none, i.e. the global CleanupPeriod.
       else if (Is(name, RetentionField)) retention = RetentionPolicy.TryParse(value, out var policy) ? policy : null;
-      // Anything but a well-formed digest reads as unshared, which at worst costs one more migration hash.
+      // Anything but a well-formed digest reads as unshared, which at worst leaves the body a copy of its own.
       else if (Is(name, Sha256Field)) sha256 = ContentStore.IsDigest(value) ? value : null;
     }
 

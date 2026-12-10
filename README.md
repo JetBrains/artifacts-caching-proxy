@@ -45,10 +45,6 @@ cache file is a hard link to it. A cache hit reads the URL's own file, as withou
 |---|---|---|
 | `ContentStore:Enabled` | `true` | Also needs a volume that can hard-link; a startup probe turns the store off otherwise. |
 | `ContentStore:MinSizeBytes` | `65536` | Smaller bodies stay unshared. `0` shares every non-empty body. |
-| `ContentStore:MigrateExisting` | `true` | Once per start, hash and share bodies stored before the store. |
-| `ContentStore:MigrationDelay` | `00:10:00` | Wait before migrating, so a rolling deploy finishes first. |
-| `ContentStore:MigrationBytesPerSecond` | `67108864` | Read budget of the migration; `0` is unlimited. |
 
 Metrics: `local_cache_dedup_enabled`, `local_cache_dedup_saved_bytes` (measured by cleanup),
-`local_cache_dedup_shares_total{outcome,source}`, `local_cache_dedup_reused_bytes_total` and
-`local_cache_dedup_migration_hashed_bytes_total`. With the store on, `local_cache_size_bytes` counts a shared body once.
+`local_cache_dedup_shares_total{outcome}` and `local_cache_dedup_reused_bytes_total`. With the store on, `local_cache_size_bytes` counts a shared body once.

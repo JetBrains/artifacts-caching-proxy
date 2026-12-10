@@ -39,13 +39,6 @@ public sealed class ContentStore
     Unshared,
   }
 
-  /// <summary>Which path asked for the share, for the metrics.</summary>
-  public enum ShareSource
-  {
-    Store,
-    Migration,
-  }
-
   private readonly ILogger<ContentStore> myLogger;
   private readonly Counter<long> mySharesCounter;
   private readonly Counter<long> myReusedBytesCounter;
@@ -120,8 +113,7 @@ public sealed class ContentStore
   /// Synchronous on purpose: a link is a metadata operation of microseconds with no asynchronous form on any
   /// platform, so offloading it would only move the wait to another pool thread.
   /// </summary>
-  public ShareOutcome Share(string file, string sha256, long length, string aliasPath, DateTime lastAccessUtc,
-    ShareSource source)
+  public ShareOutcome Share(string file, string sha256, long length, string aliasPath, DateTime lastAccessUtc)
   {
     var outcome = TryShare(file, sha256, length, aliasPath);
     if (outcome == ShareOutcome.Reused)
@@ -132,10 +124,9 @@ public sealed class ContentStore
         ShareOutcome.Stored => "stored",
         ShareOutcome.Reused => "reused",
         _ => "unshared",
-      }),
-      new KeyValuePair<string, object?>("source", source == ShareSource.Store ? "store" : "migration"));
+      }));
     if (outcome == ShareOutcome.Reused)
-      myReusedBytesCounter.Add(length, new KeyValuePair<string, object?>("source", source == ShareSource.Store ? "store" : "migration"));
+      myReusedBytesCounter.Add(length);
     return outcome;
   }
 
