@@ -249,6 +249,27 @@ public class ContentStoreTest(ITestOutputHelper output, UpstreamTestServer upstr
     Assert.Equal(oldBody, File.ReadAllBytes(ContentStore.GetBlobPath(config.LocalCachePath, Sha256(oldBody))));
   }
 
+  [Fact]
+  public void Migration_Leaves_Entries_Alone_Where_File_Identities_Cannot_Be_Read()
+  {
+    // The check after the digest is recorded compares file identities; without them it would pass whatever landed.
+    var config = NewConfig(minSizeBytes: 64);
+    var store = NewStore(config);
+    var body = RandomNumberGenerator.GetBytes(500);
+    var metadata = new CacheEntryMetadata(DateTime.UtcNow - TimeSpan.FromDays(1), "application/java-archive");
+    var entry = StoreEntry(config, "entry", body, metadata);
+
+    var migration = new ContentStoreMigration(new FakeTimeProvider(DateTimeOffset.UtcNow), config, store, NewMetrics(config),
+      NullLogger<ContentStoreMigration>.Instance)
+    {
+      GetIdentity = _ => null,
+    };
+
+    Assert.Equal(default(ContentStoreMigration.Summary), migration.MigrateAll(CancellationToken.None));
+    Assert.Equal(body, File.ReadAllBytes(entry));
+    Assert.Equal(metadata, ReadMetadata(entry));
+  }
+
   // What CachingProxy.DownloadToDiskAsync does: the old head goes, a whole new file is renamed into place, then its
   // own head is written.
   private static void LandAStore(string path, byte[] body, CacheEntryMetadata metadata)

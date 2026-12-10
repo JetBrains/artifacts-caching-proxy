@@ -43,6 +43,9 @@ public sealed class ContentStoreMigration(
   /// <summary>Called after the metadata check and before the digest is recorded. Public for tests, like <see cref="BeforeShare"/>.</summary>
   public Action<string>? BeforeRecord { get; init; }
 
+  /// <summary><see cref="HardLink.GetIdentity"/>. Public for tests, which take it away.</summary>
+  public Func<string, string?> GetIdentity { get; init; } = HardLink.GetIdentity;
+
   protected override async Task ExecuteAsync(CancellationToken stoppingToken)
   {
     if (!store.IsEnabled || !config.ContentStore.MigrateExisting)
@@ -135,6 +138,11 @@ public sealed class ContentStoreMigration(
     // onto at any moment: sharing the path would hand the store whatever body is there by then, under the digest
     // of the one we read, and every URL that later reuses that digest would serve it. A store only ever renames a
     // whole new file into place, never writes into one, so the bytes behind our name stay the ones we hashed.
+    // Without file identities a store landing as the digest is recorded would go unnoticed (see the check after
+    // the write), so leave the entry as it is; its next store shares it.
+    if (GetIdentity(path) == null)
+      return Outcome.NotEligible;
+
     var snapshotPath = path + ".tmp." + Guid.NewGuid();
     if (HardLink.TryCreate(path, snapshotPath, out _) != HardLink.Result.Created)
       return Outcome.NotEligible;
@@ -170,7 +178,7 @@ public sealed class ContentStoreMigration(
         case ContentStore.ShareOutcome.Stored:
           // The cache file itself is now the store's copy, unless a store replaced it meanwhile, which also
           // replaced the metadata checked below.
-          recorded = HardLink.GetIdentity(snapshotPath);
+          recorded = GetIdentity(snapshotPath);
           outcome = Outcome.Stored;
           break;
 
@@ -178,7 +186,7 @@ public sealed class ContentStoreMigration(
           if (!Unchanged())
             return Outcome.Changed;
 
-          recorded = HardLink.GetIdentity(aliasPath);
+          recorded = GetIdentity(aliasPath);
           File.Move(aliasPath, path, overwrite: true);
 
           // Changed between the check and the rename: the body just replaced may have been the newer one,
@@ -207,7 +215,7 @@ public sealed class ContentStoreMigration(
 
       // A store that landed between that check and this write has had its head replaced by ours, over a body that
       // is not the one we hashed. Drop the entry rather than leave it under a head that does not describe it.
-      if (HardLink.GetIdentity(path) != recorded)
+      if (recorded == null || GetIdentity(path) != recorded)
       {
         File.Delete(path);
         File.Delete(metadataPath);
