@@ -14,6 +14,7 @@ public class CachingProxyMetrics
   private readonly Counter<long> myContentCounter;
   private readonly Counter<long> myRedirectSignatureCounter;
   private readonly Counter<long> myEdgeSignatureVerdictCounter;
+  private readonly Counter<long> myKeyLockBypassCounter;
 
   public CachingProxyMetrics(IMeterFactory meterFactory, CachingProxyConfig config)
   {
@@ -25,6 +26,7 @@ public class CachingProxyMetrics
     myContentCounter = Meter.CreateCounter<long>("caching_content_bytes");
     myRedirectSignatureCounter = Meter.CreateCounter<long>("caching_redirect_signature_verifications");
     myEdgeSignatureVerdictCounter = Meter.CreateCounter<long>("caching_edge_signature_verdicts");
+    myKeyLockBypassCounter = Meter.CreateCounter<long>("caching_key_lock_bypasses");
 
     // Headroom on the volume the cache writes to. This is what actually runs out: in disk mode the cache
     // is a host path shared with whatever else the node runs, and eviction is driven by
@@ -109,6 +111,23 @@ public class CachingProxyMetrics
   /// </summary>
   public void AddContentBytes(CachingProxyStatus status, string? profile, bool authenticated, long bytes) =>
     myContentCounter.Add(bytes, TagsFor(status, profile, authenticated));
+
+  /// <summary>
+  /// A request that went ahead without its key lock permit (see <see cref="KeyLocks{TPartition}"/>).
+  /// <c>reason="same_key"</c> is a second upstream fetch of an object already being filled, which only a fill
+  /// longer than the budget causes; its volume per profile tells whether a profile's clients are worth sending
+  /// back instead. Bounded: three reasons, profiles fixed by the configuration.
+  /// </summary>
+  public void IncrementKeyLockBypass(KeyLockBypassReason reason, string? profile) =>
+    myKeyLockBypassCounter.Add(1,
+      new KeyValuePair<string, object?>("reason", reason switch
+      {
+        KeyLockBypassReason.QueuedPastLimit => "queued_past_limit",
+        KeyLockBypassReason.SameKey => "same_key",
+        KeyLockBypassReason.OtherKeys => "other_keys",
+        _ => throw new ArgumentOutOfRangeException(nameof(reason)),
+      }),
+      new KeyValuePair<string, object?>("profile", profile ?? "none"));
 
   private static TagList TagsFor(CachingProxyStatus status, string? profile, bool authenticated) =>
     new(

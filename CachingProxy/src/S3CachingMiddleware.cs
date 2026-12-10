@@ -21,7 +21,7 @@ using Microsoft.Extensions.Logging;
 namespace JetBrains.CachingProxy;
 
 [SuppressMessage("ReSharper", "ClassNeverInstantiated.Global")]
-public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amazonS3, CachingProxyConfig config, RemoteProxy remoteProxy, ResponseCache responseCache, TimeProvider timeProvider, ILogger<S3CachingMiddleware>  logger)
+public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amazonS3, CachingProxyConfig config, RemoteProxy remoteProxy, ResponseCache responseCache, TimeProvider timeProvider, CachingProxyMetrics metrics, ILogger<S3CachingMiddleware>  logger)
 {
   // User-metadata key holding our own store time (the freshness clock). We use this rather than S3's
   // LastModified, which is not under our control. Stored as a round-trippable DateTimeOffset ("O").
@@ -137,7 +137,10 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
       // against one prefix (S3 SlowDown). Pass the verb-agnostic s3Key (the limiter partitions it down
       // to its "aa/bb" prefix) so a concurrent HEAD and GET share one probe; the only verb-specific
       // outputs (large-object HEAD head, GET redirect) are cheap local work.
-      using var keyLock = await myKeyLocks.AcquireAsync(s3Key, context.RequestAborted);
+      var followsSelfRedirects = RemoteProxy.FollowsSelfRedirects(remoteServer.Profile);
+      using var keyLock = await myKeyLocks.AcquireAsync(s3Key, followsSelfRedirects, context.RequestAborted);
+      if (keyLock.BypassReason != KeyLockBypassReason.None)
+        metrics.IncrementKeyLockBypass(keyLock.BypassReason, remoteServer.ProfileName);
       if (keyLock.State == KeyLockState.SendBack)
       {
         await remoteProxy.RedirectToSelfAsync(context, rule);
@@ -287,7 +290,7 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
       // redirect is decided below, from a size only the upstream head can tell us, and the head has to
       // match that decision.
       fetchUpstream:
-      if (waited && !RemoteProxy.IsReplayable(await responseCache.GetCachedStatusCode(s3Key, context.RequestAborted), isHead))
+      if (waited && followsSelfRedirects && !RemoteProxy.IsReplayable(await responseCache.GetCachedStatusCode(s3Key, context.RequestAborted), isHead))
       {
         await remoteProxy.RedirectToSelfAsync(context, rule);
         return;

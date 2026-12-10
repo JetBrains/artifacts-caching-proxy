@@ -2675,11 +2675,46 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
   }
 
   [Fact]
-  public async Task Request_Queued_Behind_A_Slow_Fetch_Is_Sent_Back_To_Ask_Again()
+  public async Task Oci_Request_Queued_Behind_A_Slow_Fetch_Is_Sent_Back_To_Ask_Again()
   {
     // The leader streams to its own client while it stores, so a waiter has no head to send until the whole body
-    // is in, and Gradle's 30 s read timeout or a load balancer's idle timeout would cut it. ~4 s of body against a
-    // 1 s budget: the waiter is redirected to itself, query and all, and nothing is cached for it.
+    // is in, and Docker 29 gives up after 30 s without one. ~4 s of body against a 1 s budget: the waiter is
+    // redirected to itself, query and all, and nothing is cached for it.
+    myUpstreamServer.SlowBodyChunks = 8;
+    myUpstreamServer.SlowBodyChunkDelayMs = 500;
+    try
+    {
+      var proxy = CreateTimeoutProxy(requestTimeoutSec: 1, idleReadTimeoutSec: 60, oci: true);
+      var before = myUpstreamServer.SlowBodyRequestCount;
+
+      var responses = await Task.WhenAll(
+        proxy.Server.CreateRequest("/v2/slow/slow-body.bin?a=1").GetAsync(),
+        proxy.Server.CreateRequest("/v2/slow/slow-body.bin?a=1").GetAsync());
+
+      Assert.Equal(before + 1, myUpstreamServer.SlowBodyRequestCount);
+      Assert.Equal([nameof(CachingProxyStatus.MISS), nameof(CachingProxyStatus.UPSTREAM_PENDING)],
+        responses.Select(r => r.Headers.GetValues(CachingProxyConstants.StatusHeader).Single()).Order());
+      var pending = responses.Single(r => r.StatusCode == HttpStatusCode.TemporaryRedirect);
+      Assert.Equal("/v2/slow/slow-body.bin?a=1", pending.Headers.Location?.OriginalString);
+      Assert.True(pending.Headers.CacheControl?.NoStore);
+      foreach (var response in responses) response.Dispose();
+
+      using var again = await proxy.Server.CreateRequest("/v2/slow/slow-body.bin?a=1").GetAsync();
+      AssertStatusHeader(again, CachingProxyStatus.HIT);
+    }
+    finally
+    {
+      myUpstreamServer.SlowBodyChunks = 20;
+      myUpstreamServer.SlowBodyChunkDelayMs = 200;
+    }
+  }
+
+  [Fact]
+  public async Task Request_Queued_Behind_A_Slow_Fetch_Fetches_On_Its_Own_Unless_Oci()
+  {
+    // Gradle's Apache HttpClient refuses a redirect to a URL it has already been sent to (CircularRedirectException;
+    // through the redirector that is the first one), so outside OCI a waiter past the budget fetches the object
+    // itself: one more upstream fetch, never a redirect.
     myUpstreamServer.SlowBodyChunks = 8;
     myUpstreamServer.SlowBodyChunkDelayMs = 500;
     try
@@ -2691,16 +2726,13 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
         proxy.Server.CreateRequest("/slow/slow-body.bin?a=1").GetAsync(),
         proxy.Server.CreateRequest("/slow/slow-body.bin?a=1").GetAsync());
 
-      Assert.Equal(before + 1, myUpstreamServer.SlowBodyRequestCount);
-      Assert.Equal([nameof(CachingProxyStatus.MISS), nameof(CachingProxyStatus.UPSTREAM_PENDING)],
-        responses.Select(r => r.Headers.GetValues(CachingProxyConstants.StatusHeader).Single()).Order());
-      var pending = responses.Single(r => r.StatusCode == HttpStatusCode.TemporaryRedirect);
-      Assert.Equal("/slow/slow-body.bin?a=1", pending.Headers.Location?.OriginalString);
-      Assert.True(pending.Headers.CacheControl?.NoStore);
-      foreach (var response in responses) response.Dispose();
-
-      using var again = await proxy.Server.CreateRequest("/slow/slow-body.bin?a=1").GetAsync();
-      AssertStatusHeader(again, CachingProxyStatus.HIT);
+      Assert.Equal(before + 2, myUpstreamServer.SlowBodyRequestCount);
+      Assert.All(responses, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
+      foreach (var response in responses)
+      {
+        Assert.Equal(UpstreamTestServer.SlowBodyChunkSize * 8, (await response.Content.ReadAsByteArrayAsync()).Length);
+        response.Dispose();
+      }
     }
     finally
     {
@@ -2736,7 +2768,7 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
   }
 
   [Fact]
-  public async Task Request_Queued_Past_The_Limit_Fetches_On_Its_Own()
+  public async Task Oci_Request_Queued_Past_The_Limit_Fetches_On_Its_Own()
   {
     // An upstream that trickles keeps the leader's permit for as long as it trickles, and Docker 26 follows any
     // number of redirects. So once an object has been queuing for OciPendingUpstreams.Limit, its waiters stop
@@ -2745,18 +2777,18 @@ public class CachingProxyTest : IAsyncLifetime, IClassFixture<UpstreamTestServer
     myUpstreamServer.SlowBodyChunkDelayMs = 500;
     try
     {
-      var proxy = CreateTimeoutProxy(requestTimeoutSec: 1, idleReadTimeoutSec: 60);
+      var proxy = CreateTimeoutProxy(requestTimeoutSec: 1, idleReadTimeoutSec: 60, oci: true);
       var before = myUpstreamServer.SlowBodyRequestCount;
 
-      var leader = proxy.Server.CreateRequest("/slow/slow-body.bin").GetAsync();
+      var leader = proxy.Server.CreateRequest("/v2/slow/slow-body.bin").GetAsync();
       await Task.Delay(200);
 
-      using (var pending = await proxy.Server.CreateRequest("/slow/slow-body.bin").GetAsync())
+      using (var pending = await proxy.Server.CreateRequest("/v2/slow/slow-body.bin").GetAsync())
         AssertStatusHeader(pending, CachingProxyStatus.UPSTREAM_PENDING);
 
       myTimeProvider.Advance(OciPendingUpstreams.Limit);
 
-      using var own = await proxy.Server.CreateRequest("/slow/slow-body.bin").GetAsync();
+      using var own = await proxy.Server.CreateRequest("/v2/slow/slow-body.bin").GetAsync();
       Assert.Equal(HttpStatusCode.OK, own.StatusCode);
       AssertStatusHeader(own, CachingProxyStatus.MISS);
       Assert.Equal(UpstreamTestServer.SlowBodyChunkSize * 8, (await own.Content.ReadAsByteArrayAsync()).Length);

@@ -622,6 +622,14 @@ public partial class RemoteProxy(
     cached?.StatusCode >= HttpStatusCode.OK && (isHead || cached.Body != null);
 
   /// <summary>
+  /// Whether a client of <paramref name="profile"/> may get <see cref="RedirectToSelfAsync"/>. Docker follows it as
+  /// a new request. Gradle runs Apache HttpClient with circular redirects refused: it throws
+  /// CircularRedirectException on a Location it has already been sent to, which through the redirector is the
+  /// very first redirect to self.
+  /// </summary>
+  public static bool FollowsSelfRedirects(CachingProfile? profile) => profile is { Oci: true };
+
+  /// <summary>
   /// Sends the client back to the URL it asked for, so it asks again with its header timer reset (see
   /// <see cref="OciPendingUpstreams"/>). The query rides along: the redirector's signature covers it, so the next
   /// request authenticates like this one, until the signature expires. Relative, so it stays on whichever host
