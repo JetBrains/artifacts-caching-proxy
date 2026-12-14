@@ -559,6 +559,9 @@ public class CachingProfileTest
                "/github.com/owner/repo/archive/main.tar.gz",
                "/github.com/owner/repo/archive/refs/heads/1.2.3.tar.gz",
                "/github.com/owner/repo/archive/1.x.zip",
+               "/github.com/owner/repo/archive/1.2.x.tar.gz",
+               "/codeload.github.com/spring-projects/spring-framework/tar.gz/6.1.x",
+               "/raw.githubusercontent.com/owner/repo/2.0.x/file.txt",
                "/github.com/owner/repo/archive/release-1.2.tar.gz",
                $"/github.com/owner/repo/archive/{sha[..12]}.tar.gz",
                "/codeload.github.com/owner/repo/tar.gz/main",
@@ -583,9 +586,9 @@ public class CachingProfileTest
     Rules =
     [
       new CachingRule { Pattern = @"^/github\.com/[^/]+/[^/]+/releases/download/" },
-      new CachingRule { Pattern = @"^/github\.com/[^/]+/[^/]+/archive/(?:refs/tags/|[0-9a-f]{40}\.(?:tar\.gz|zip)$|v?\d+(?:\.\d+)+[0-9A-Za-z.+-]*\.(?:tar\.gz|zip)$)" },
-      new CachingRule { Pattern = @"^/codeload\.github\.com/[^/]+/[^/]+/(?:tar\.gz|zip)/(?:refs/tags/|[0-9a-f]{40}$|v?\d+(?:\.\d+)+[0-9A-Za-z.+-]*$)" },
-      new CachingRule { Pattern = @"^/raw\.githubusercontent\.com/[^/]+/[^/]+/(?:refs/tags/|[0-9a-f]{40}/|v?\d+(?:\.\d+)+[0-9A-Za-z.+-]*/)" },
+      new CachingRule { Pattern = @"^/github\.com/[^/]+/[^/]+/archive/(?:refs/tags/|[0-9a-f]{40}\.(?:tar\.gz|zip)$|v?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.+-]*)?\.(?:tar\.gz|zip)$)" },
+      new CachingRule { Pattern = @"^/codeload\.github\.com/[^/]+/[^/]+/(?:tar\.gz|zip)/(?:refs/tags/|[0-9a-f]{40}$|v?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.+-]*)?$)" },
+      new CachingRule { Pattern = @"^/raw\.githubusercontent\.com/[^/]+/[^/]+/(?:refs/tags/|[0-9a-f]{40}/|v?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.+-]*)?/)" },
       new CachingRule { Pattern = ".", RefreshAfter = TimeSpan.FromMinutes(5) },
     ]
   };
