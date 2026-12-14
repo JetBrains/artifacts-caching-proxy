@@ -1,8 +1,8 @@
 # Memory
 
 ## Index
-- [[build/dotnet-environment-setup]] Building the artifacts-caching-proxy .NET solution requires the ICU library: dotnet (installed via dotnet-install.sh to 
-- [[testing/caching-proxy-unit-tests]] The unit test suite (CachingProxyTests, net10.0) runs with `dotnet test` and has 734 tests, all passing on a clean build
-- [[config/caching-proxy-settings]] The config binder ignores unknown configuration keys: CachingProxyConfig is loaded with `Get<CachingProxyConfig>()` from
-- [[caching/oci-self-redirect]] The `OciPendingUpstreams` class and `RemoteProxy.RedirectToSelfAsync` handle OCI self-redirects; `RemoteProxy.FollowsSel
-- [[caching/local-cache-writes]] Temporary files in CachingProxy are written as `<cachedFile>.tmp.<Guid>` and then moved into place with `File.Move(sourc
+- [[build/dotnet-environment-setup]] Building the .NET solution: the ICU library requirement and the SDK version pinned in global.json
+- [[testing/caching-proxy-unit-tests]] Running the CachingProxyTests unit suite with `dotnet test`, its test count, and the ContentStore last-access test
+- [[config/caching-proxy-settings]] How the config binder handles unknown or removed configuration keys
+- [[caching/oci-self-redirect]] OCI self-redirects in RemoteProxy and which caching profiles follow them
+- [[caching/local-cache-writes]] Temp-file naming and move-into-place when two fetches write the same cache key
