@@ -524,6 +524,72 @@ public class CachingProfileTest
     Assert.DoesNotContain(profile.Rules, rule => rule.Redirect);
   }
 
+  [Fact]
+  public void Github_Profile_Caches_Pinned_Refs_Forever_And_Revalidates_Branches()
+  {
+    // Mirrors the shipped github profile (appsettings.json). A release asset, a commit SHA, refs/tags/
+    // or a version-shaped ref names content that does not move; any other ref is a branch.
+    var profile = GithubProfile();
+    const string sha = "c104610f4c0af9a08c15957837c2c6847a1512e3";
+
+    foreach (var immutable in new[]
+             {
+               "/github.com/JetBrains/jbdu/releases/download/v1.0/jbdu.zip",
+               "/github.com/bazelbuild/rules_rust/releases/download/0.56.0/rules_rust-0.56.0.tar.gz",
+               $"/github.com/owner/repo/archive/{sha}.tar.gz",
+               $"/github.com/owner/repo/archive/{sha}.zip",
+               "/github.com/owner/repo/archive/refs/tags/release-2024.tar.gz",
+               "/github.com/owner/repo/archive/1.2.3.tar.gz",
+               "/github.com/owner/repo/archive/v1.2.3-rc1.zip",
+               $"/codeload.github.com/develar/psi-syntax/tar.gz/{sha}",
+               "/codeload.github.com/owner/repo/zip/refs/tags/release-2024",
+               "/codeload.github.com/owner/repo/tar.gz/v0.15.2",
+               $"/raw.githubusercontent.com/tikv/jemallocator/{sha}/Cargo.toml",
+               "/raw.githubusercontent.com/owner/repo/refs/tags/stable/file.txt",
+               "/raw.githubusercontent.com/owner/repo/v2.0.1/install.sh",
+             })
+    {
+      var rule = profile.Match(immutable);
+      Assert.NotNull(rule);
+      Assert.Null(rule!.RefreshAfter);
+    }
+
+    foreach (var mutable in new[]
+             {
+               "/github.com/owner/repo/archive/main.tar.gz",
+               "/github.com/owner/repo/archive/refs/heads/1.2.3.tar.gz",
+               "/github.com/owner/repo/archive/1.x.zip",
+               "/github.com/owner/repo/archive/release-1.2.tar.gz",
+               $"/github.com/owner/repo/archive/{sha[..12]}.tar.gz",
+               "/codeload.github.com/owner/repo/tar.gz/main",
+               "/codeload.github.com/owner/repo/tar.gz/refs/heads/main",
+               $"/codeload.github.com/owner/repo/tar.gz/{sha}x",
+               "/raw.githubusercontent.com/owner/repo/master/schema.json",
+               "/raw.githubusercontent.com/owner/repo/refs/heads/main/file.txt",
+               "/raw.githubusercontent.com/owner/repo/HEAD/file.txt",
+             })
+    {
+      var rule = profile.Match(mutable);
+      Assert.NotNull(rule);
+      Assert.Equal(TimeSpan.FromMinutes(5), rule!.RefreshAfter);
+    }
+
+    Assert.DoesNotContain(profile.Rules, rule => rule.Redirect);
+  }
+
+  // The shipped github profile, kept in the same order as CachingProxy/appsettings.json.
+  private static CachingProfile GithubProfile() => new()
+  {
+    Rules =
+    [
+      new CachingRule { Pattern = @"^/github\.com/[^/]+/[^/]+/releases/download/" },
+      new CachingRule { Pattern = @"^/github\.com/[^/]+/[^/]+/archive/(?:refs/tags/|[0-9a-f]{40}\.(?:tar\.gz|zip)$|v?\d+(?:\.\d+)+[0-9A-Za-z.+-]*\.(?:tar\.gz|zip)$)" },
+      new CachingRule { Pattern = @"^/codeload\.github\.com/[^/]+/[^/]+/(?:tar\.gz|zip)/(?:refs/tags/|[0-9a-f]{40}$|v?\d+(?:\.\d+)+[0-9A-Za-z.+-]*$)" },
+      new CachingRule { Pattern = @"^/raw\.githubusercontent\.com/[^/]+/[^/]+/(?:refs/tags/|[0-9a-f]{40}/|v?\d+(?:\.\d+)+[0-9A-Za-z.+-]*/)" },
+      new CachingRule { Pattern = ".", RefreshAfter = TimeSpan.FromMinutes(5) },
+    ]
+  };
+
   // The shipped go profile, kept in the same order as CachingProxy/appsettings.json.
   private static CachingProfile GoProfile() => new()
   {
