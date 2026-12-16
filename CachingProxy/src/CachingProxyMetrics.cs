@@ -146,8 +146,11 @@ public class CachingProxyMetrics
   /// <see cref="RedirectSignatureKeyRing"/>). This is what makes a rotation finishable: the retiring key
   /// may only be dropped once <c>key_role="retiring"</c> stops appearing, and a <c>"mismatch"</c> spike
   /// means the signer moved to a key this side does not hold. Cardinality is bounded by the ring size.
+  /// <para>MRI-5563: a key configured on a routed prefix reports <c>"prefix"</c> when it verified there.
+  /// That ring is exclusive to its endpoint; a mismatch reports <c>"mismatch"</c> with fingerprint
+  /// <c>"none"</c>, while the log lists the prefix ring's fingerprints.</para>
   /// </summary>
-  /// <param name="keyRole">"active", "retiring", or "mismatch".</param>
+  /// <param name="keyRole">"active", "retiring", "prefix", or "mismatch".</param>
   /// <param name="keyFingerprint">Fingerprint of the matched key, or "none" when nothing matched.</param>
   public void IncrementRedirectSignatureVerification(string keyRole, string keyFingerprint)
   {

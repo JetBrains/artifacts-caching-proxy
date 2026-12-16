@@ -296,6 +296,7 @@ public static class AuthExtensions
         keyRing = RedirectSignatureKeyRing.Parse(signatureConfig.Key);
       if (!string.IsNullOrWhiteSpace(signatureConfig.PublicKeys))
         publicKeyRing = RedirectSignaturePublicKeyRing.Parse(signatureConfig.PublicKeys);
+      RejectPrefixKeysInRedirectorRing(cachingProxyConfig!, publicKeyRing);
       if (signatureConfig.MaxLifetime <= TimeSpan.Zero)
         throw new ArgumentException("InboundAuth.RedirectSignature.MaxLifetime must be positive.");
       if (signatureConfig.ClockSkew < TimeSpan.Zero)
@@ -306,7 +307,8 @@ public static class AuthExtensions
 
     // The default scheme is the one credential this deployment accepts. When it accepts both, it is a
     // policy scheme that forwards each request to whichever handler its credentials fit - cr_sig present
-    // => the signature handler, otherwise JwtBearer - so a single [Authorize] on the prefix takes either.
+    // or a routed prefix ring exists => the signature handler, otherwise JwtBearer - so a single [Authorize]
+    // on the prefix takes either.
     // The two never coexist on one request anyway: the JWT is dropped on the cross-host redirect that
     // carries the signature.
     var defaultScheme = validatesJwt
@@ -326,11 +328,14 @@ public static class AuthExtensions
 
     if (redirectSignature != null)
     {
+      // A prefix ring is exclusive, so its endpoint always uses the signature handler, cr_sig or not. A
+      // client JWT therefore establishes no identity there, including for anything that reads context.User.
       if (validatesJwt)
         authenticationBuilder
           .AddPolicyScheme(CombinedInboundScheme, displayName: null, options =>
             options.ForwardDefaultSelector = context =>
-              context.Request.Query.ContainsKey(RedirectSignatureAuthenticationHandler.SignatureQueryParam)
+              context.Request.Query.ContainsKey(RedirectSignatureAuthenticationHandler.SignatureQueryParam) ||
+              RemoteServers.GetRemoteServer(context)?.RedirectSignaturePublicKeys != null
                 ? RedirectSignatureAuthenticationHandler.SchemeName
                 : JwtBearerDefaults.AuthenticationScheme);
 
@@ -453,6 +458,26 @@ public static class AuthExtensions
         other.PrivateKey != auth.PrivateKey || other.GitHubApiBaseUrl != auth.GitHubApiBaseUrl)
       throw new ArgumentException(
         $"UpstreamAuth '{name}' and '{otherName}' share ClientId '{auth.ClientId}' with different credentials.");
+  }
+
+  // MRI-5563: a prefix's own keys are the only ones it accepts, so the redirector, which signs for any
+  // jetbrains.team JWT, must not hold one of them too - that would let it sign for the prefix after all.
+  private static void RejectPrefixKeysInRedirectorRing(
+    CachingProxyConfig config, RedirectSignaturePublicKeyRing? redirectorRing)
+  {
+    if (redirectorRing == null) return;
+    var redirectorFingerprints = redirectorRing.Keys.Select(static key => key.Fingerprint).ToHashSet();
+    for (var i = 0; i < config.Prefixes.Length; i++)
+    {
+      var raw = config.Prefixes[i].RedirectSignaturePublicKeys;
+      if (string.IsNullOrWhiteSpace(raw)) continue;
+      var setting = $"Prefixes[{i}].RedirectSignaturePublicKeys";
+      foreach (var key in RedirectSignaturePublicKeyRing.Parse(raw, setting).Keys)
+        if (redirectorFingerprints.Contains(key.Fingerprint))
+          throw new ArgumentException(
+            $"{setting} lists key {key.Fingerprint}, which is also in InboundAuth.RedirectSignature.PublicKeys. " +
+            "A prefix's own keys must not be the redirector's.");
+    }
   }
 }
 

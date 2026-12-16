@@ -22,7 +22,7 @@ public class RedirectSignatureOptions : AuthenticationSchemeOptions
   public CachingProxyConfig.RedirectSignatureConfig Config { get; set; } = null!;
 
   // Config.Key and Config.PublicKeys parsed and validated once at startup, so the per-request path
-  // never re-encodes key material. At least one is non-null whenever this scheme is registered.
+  // never re-encodes key material. They may be null when a per-prefix key is the only signature source.
   public RedirectSignatureKeyRing? KeyRing { get; set; }
 
   public RedirectSignaturePublicKeyRing? PublicKeyRing { get; set; }
@@ -37,10 +37,10 @@ public class RedirectSignatureOptions : AuthenticationSchemeOptions
 }
 
 /// <summary>
-/// Validates HMAC-signed redirects issued by the cache-redirector. The redirector, after validating a
-/// client JWT itself, hands the client a 307 to this proxy with two extra query parameters:
+/// Validates signed redirects issued by the cache-redirector or by a key configured on the routed prefix. The
+/// redirector, after validating a client JWT itself, hands the client a 307 to this proxy with two extra query parameters:
 /// <c>cr_exp</c> (Unix-seconds expiry) and <c>cr_sig</c>
-/// (<c>base64url(HMAC-SHA256(key, path_and_query + "\n" + cr_exp))</c>), where <c>path_and_query</c> is
+/// (<c>base64url(HMAC-SHA256(key, path_and_query + "\n" + cr_exp))</c> or raw ECDSA P-256), where <c>path_and_query</c> is
 /// the request line as it arrives here with the two <c>cr_*</c> parameters removed. Because the client
 /// follows the 307 to a different host, its <c>Authorization</c> header (the JWT) is dropped en route, so
 /// this signature is the only credential a redirected request carries — it must therefore be sufficient
@@ -50,6 +50,10 @@ public class RedirectSignatureOptions : AuthenticationSchemeOptions
 /// <para>
 /// The signature is checked against every key in <see cref="RedirectSignatureKeyRing"/> so that a rotation
 /// has an overlap window. Which key matched is reported (log + metric) but never taken from the request.
+/// </para>
+/// <para>
+/// A <see cref="RemoteServers.RemoteServer.RedirectSignaturePublicKeys"/> ring on the selected endpoint is
+/// exclusive: only those keys verify there. Without one, the global HMAC and ECDSA rings apply as before.
 /// </para>
 /// </summary>
 public sealed class RedirectSignatureAuthenticationHandler(
@@ -87,13 +91,22 @@ public sealed class RedirectSignatureAuthenticationHandler(
 
   private AuthenticateResult Verify()
   {
+    var server = RemoteServers.GetRemoteServer(Context);
+    var prefixKeys = server?.RedirectSignaturePublicKeys;
     // cr_exp is used verbatim (as the string that arrived on the wire) in the signed payload, so a
     // valid signature pins the exact bytes the redirector signed; it is only additionally parsed as a
     // number for the expiry check.
     var expiry = Request.Query[ExpiryQueryParam].ToString();
     var signature = Request.Query[SignatureQueryParam].ToString();
     if (string.IsNullOrEmpty(expiry) || string.IsNullOrEmpty(signature))
+    {
+      // When a route has its own ring, CombinedInbound forwards here even without cr_sig, so a client JWT
+      // never reaches JwtBearer. No identity, so the prefix's [Authorize] answers 401, as for no credential.
+      if (Request.Headers.Authorization.Count > 0 && prefixKeys != null)
+        Logger.LogDebug("Ignoring the Authorization header: prefix {Prefix} accepts only its configured redirect-signature keys",
+          server?.Prefix);
       return AuthenticateResult.NoResult();
+    }
 
     if (!long.TryParse(expiry, out var expiryUnixSeconds))
       return Fail("cr_exp is not an integer");
@@ -102,11 +115,11 @@ public sealed class RedirectSignatureAuthenticationHandler(
     // values outside its range, turning a bad credential into a 500 response.
     var nowUnixSeconds = timeProvider.GetUtcNow().ToUnixTimeSeconds();
     if (expiryUnixSeconds < nowUnixSeconds - Options.Config.ClockSkew.TotalSeconds)
-      return Expired(signature, expiry);
+      return prefixKeys != null ? Fail("signature expired") : Expired(signature, expiry);
     if (expiryUnixSeconds > nowUnixSeconds + Options.Config.MaxLifetime.TotalSeconds + Options.Config.ClockSkew.TotalSeconds)
       return Fail("signature expiry exceeds the maximum lifetime");
 
-    var outcome = MatchingKey(signature, expiry, out var keyRole, out var keyFingerprint);
+    var outcome = MatchingKey(signature, expiry, prefixKeys, out var keyRole, out var keyFingerprint);
     if (outcome == SignatureCheck.Malformed)
       return Fail("cr_sig is not valid base64url");
 
@@ -116,11 +129,14 @@ public sealed class RedirectSignatureAuthenticationHandler(
       metrics.IncrementRedirectSignatureVerification(keyRole, keyFingerprint);
 
       // Only a DNS name: it becomes the authority of the links we store. A signed bad value is a redirector
-      // bug, so the request is still served, with the configured host.
+      // bug, so the request is still served, with the configured host. A per-prefix signer is not a redirector
+      // deployment, and its key must not choose where our stored links point.
       var publicHost = Request.Query[PublicHostQueryParam].ToString();
       if (publicHost.Length > 0)
       {
-        if (Uri.CheckHostName(publicHost) == UriHostNameType.Dns)
+        if (prefixKeys != null)
+          Logger.LogWarning("Ignoring {Param} signed by per-prefix key {Fingerprint}", PublicHostQueryParam, keyFingerprint);
+        else if (Uri.CheckHostName(publicHost) == UriHostNameType.Dns)
           Context.Items[CachingProxyConstants.PublicHostItemKey] = publicHost.ToLowerInvariant();
         else
           Logger.LogWarning("Ignoring signed {Param} that is not a host name: {Value}", PublicHostQueryParam, publicHost);
@@ -136,11 +152,15 @@ public sealed class RedirectSignatureAuthenticationHandler(
     // Its own metric tag because mid-rotation this means the steps ran out of order — the signer moved to
     // a key never staged here. The ring's fingerprints are not secret, so log them to make that visible.
     metrics.IncrementRedirectSignatureVerification("mismatch", "none");
-    return Fail($"signature mismatch (fingerprints: {RingFingerprints()})");
+    return Fail($"signature mismatch (fingerprints: {RingFingerprints(prefixKeys)})");
   }
 
-  private string RingFingerprints() => string.Join(", ",
-    new[] { Options.KeyRing?.ToString(), Options.PublicKeyRing?.ToString() }.Where(one => one != null));
+  private string RingFingerprints(RedirectSignaturePublicKeyRing? prefixKeys) => string.Join(", ",
+    new[]
+    {
+      prefixKeys != null ? $"prefix: {prefixKeys}" : Options.KeyRing?.ToString(),
+      prefixKeys == null ? Options.PublicKeyRing?.ToString() : null,
+    }.Where(one => one != null));
 
   private enum SignatureCheck { Malformed, Mismatch, Matched }
 
@@ -148,7 +168,11 @@ public sealed class RedirectSignatureAuthenticationHandler(
   // mid-rotation. HMAC comparisons are constant-time; the number of them reveals only which key
   // matched, not secret. The two rings are tried in turn because a signature carries nothing that says
   // which kind it is, and both are live while the redirector moves between them.
-  private SignatureCheck MatchingKey(string signature, string expiry, out string role, out string fingerprint)
+  //
+  // A routed prefix ring is exclusive: it replaces both global rings for that endpoint. The router has
+  // already selected the alias and its fixed upstream; there is no second path matcher here.
+  private SignatureCheck MatchingKey(string signature, string expiry, RedirectSignaturePublicKeyRing? prefixKeys,
+    out string role, out string fingerprint)
   {
     role = "";
     fingerprint = "";
@@ -164,6 +188,16 @@ public sealed class RedirectSignatureAuthenticationHandler(
     }
 
     var signedPayload = Encoding.UTF8.GetBytes($"{PathAndQueryWithoutSignatureParams()}\n{expiry}");
+
+    if (prefixKeys != null)
+    {
+      var index = prefixKeys.Matching(providedSignature, signedPayload);
+      if (index < 0)
+        return SignatureCheck.Mismatch;
+      role = "prefix";
+      fingerprint = prefixKeys.Keys[index].Fingerprint;
+      return SignatureCheck.Matched;
+    }
 
     var keys = Options.KeyRing?.Keys ?? [];
     for (var i = 0; i < keys.Length; i++)
@@ -192,10 +226,12 @@ public sealed class RedirectSignatureAuthenticationHandler(
   /// An expired signature: a failure, and for one we signed, the redirector URL to renew it at - see
   /// <see cref="HandleChallengeAsync"/>. Ours is the common case, a client resuming a slow download on the
   /// signed URL after it expired (CACHE-REDIRECTOR-4Q), so it is logged as information when it can be renewed.
+  /// <para>Only the global rings count as ours here. Expired signatures on an endpoint with its own ring are
+  /// rejected before this method is called: that key is not a redirector credential.</para>
   /// </summary>
   private AuthenticateResult Expired(string signature, string expiry)
   {
-    if (MatchingKey(signature, expiry, out _, out _) != SignatureCheck.Matched ||
+    if (MatchingKey(signature, expiry, prefixKeys: null, out _, out _) != SignatureCheck.Matched ||
         RedirectorUrlForThisRequest() is not { } renewAt)
       return Fail("signature expired");
 
@@ -226,6 +262,7 @@ public sealed class RedirectSignatureAuthenticationHandler(
     var kept = queryStart < 0 ? "" : KeepNonSignatureParams(rawTarget[(queryStart + 1)..], dropPublicHost: true);
     return kept.Length > 0 ? $"{root}{path}?{kept}" : $"{root}{path}";
   }
+
 
   // Reconstruct the exact string the redirector signed: the raw (undecoded) request line with the
   // trailing cr_exp/cr_sig parameters stripped. Operating on the raw target byte-matches how the

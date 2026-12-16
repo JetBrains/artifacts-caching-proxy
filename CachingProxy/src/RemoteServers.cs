@@ -36,6 +36,13 @@ public partial class RemoteServers : EndpointDataSource
       var prefix = config.Prefixes[i];
       var (trimmedPrefix, remoteUri, matched, isGated, template) = parsed[i];
       var matchedAuth = matched?.Value;
+      var redirectSignaturePublicKeys = string.IsNullOrWhiteSpace(prefix.RedirectSignaturePublicKeys) ? null
+        : RedirectSignaturePublicKeyRing.Parse(prefix.RedirectSignaturePublicKeys,
+          $"Prefixes[{i}].RedirectSignaturePublicKeys");
+      if (redirectSignaturePublicKeys != null && prefix.IsPrivate != true)
+        throw new ArgumentException(
+          $"Prefix '{prefix.Prefix}' configures RedirectSignaturePublicKeys but is not private. " +
+          "A prefix with redirect-signature keys must set IsPrivate=true.");
       if (matchedAuth != null && !remoteUri.IsSecureOrLoopback())
         throw new ArgumentException(
           $"Authenticated upstream '{remoteUri}' must use HTTPS except on loopback.");
@@ -59,6 +66,7 @@ public partial class RemoteServers : EndpointDataSource
         // label - which Prometheus reads as no label at all, forking a series off the "none" bucket.
         ProfileName = profileName,
         DefaultNamespace = prefix.DefaultNamespace,
+        RedirectSignaturePublicKeys = redirectSignaturePublicKeys,
         Retention = ParseRetention(prefix),
         UrlRewrite = publicUri == null ? null
           : new UpstreamUrlRewrite(remoteUri, publicUri, OtherRoots(config.Prefixes, parsed, i, publicUrl!)),
@@ -310,6 +318,7 @@ public partial class RemoteServers : EndpointDataSource
     }
   }
 
+
   private static Uri PublicRootOf(Uri publicUrl, string prefixPath) =>
     new(publicUrl.AbsoluteUri + prefixPath.TrimStart('/') + '/', UriKind.Absolute);
 
@@ -408,6 +417,9 @@ public partial class RemoteServers : EndpointDataSource
     /// metric can slice a request by (see <see cref="CachingProxyMetrics.IncrementRequests"/>).
     /// </summary>
     public string? ProfileName { get; init; }
+
+    /// <summary>The ECDSA keys authorized for this routed prefix, or null when it uses the global inbound ring.</summary>
+    public RedirectSignaturePublicKeyRing? RedirectSignaturePublicKeys { get; init; }
 
     /// <summary>
     /// The namespace an unqualified OCI repository name expands into (Docker Hub's <c>library</c>), or null
