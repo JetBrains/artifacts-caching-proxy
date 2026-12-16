@@ -606,6 +606,124 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
     });
   }
 
+  // MRI-5563: a prefix listed in ScopedPublicKeys is owned by its scoped key. Here /private-nuget/ is - a
+  // gated prefix like /private/, on the same upstream - with the redirector's HMAC key and JWT validation on.
+
+  [Fact]
+  public async Task Jwt_Is_Rejected_On_A_Prefix_Owned_By_A_Scoped_Key()
+  {
+    await WithScopedKeyOnPrivateNuget(async (client, _) =>
+    {
+      client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", MintToken());
+
+      var response = await client.GetAsync("/private-nuget/one.jar");
+
+      Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+      Assert.Equal("Basic", Assert.Single(response.Headers.WwwAuthenticate).Scheme);
+    });
+  }
+
+  [Fact]
+  public async Task Basic_Password_Jwt_Is_Rejected_On_A_Prefix_Owned_By_A_Scoped_Key()
+  {
+    await WithScopedKeyOnPrivateNuget(async (client, _) =>
+    {
+      client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+        "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"user:{MintToken()}")));
+
+      var response = await client.GetAsync("/PRIVATE-NUGET/one.jar");
+
+      Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    });
+  }
+
+  [Fact]
+  public async Task Jwt_Is_Still_Accepted_Off_The_Owned_Prefix()
+  {
+    await WithScopedKeyOnPrivateNuget(async (client, _) =>
+    {
+      client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", MintToken());
+
+      var response = await client.GetAsync("/private/one.jar");
+
+      Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    });
+  }
+
+  [Fact]
+  public async Task Redirector_Signature_Is_Rejected_On_A_Prefix_Owned_By_A_Scoped_Key()
+  {
+    await WithScopedKeyOnPrivateNuget(async (client, host) =>
+    {
+      using var verifications = new RedirectSignatureScopedKeyTest.VerificationRecorder(host);
+
+      var response = await client.GetAsync(Sign("/private-nuget/one.jar"));
+
+      Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+      Assert.Equal([$"not_owner/{RedirectSignatureKeyRing.Fingerprint(SigningKey)}"], verifications.Recorded);
+    });
+  }
+
+  [Fact]
+  public async Task Redirector_Signature_Is_Still_Accepted_Off_The_Owned_Prefix()
+  {
+    await WithScopedKeyOnPrivateNuget(async (client, _) =>
+    {
+      var response = await client.GetAsync(Sign("/private/one.jar"));
+
+      Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    });
+  }
+
+  [Fact]
+  public async Task Scoped_Signature_Is_Accepted_On_Its_Owned_Prefix()
+  {
+    await WithScopedKeyOnPrivateNuget(async (client, host) =>
+    {
+      using var verifications = new RedirectSignatureScopedKeyTest.VerificationRecorder(host);
+
+      var response = await client.GetAsync(SignEcdsa("/private-nuget/one.jar", mySigningPair));
+
+      Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+      Assert.Equal("artifact-body", await response.Content.ReadAsStringAsync());
+      Assert.Equal(
+        [$"scoped/{RedirectSignaturePublicKeyRing.Fingerprint(mySigningPair.ExportSubjectPublicKeyInfo())}"],
+        verifications.Recorded);
+    });
+  }
+
+  [Fact]
+  public async Task Scoped_Signature_Is_Rejected_Off_Its_Owned_Prefix()
+  {
+    await WithScopedKeyOnPrivateNuget(async (client, _) =>
+    {
+      var response = await client.GetAsync(SignEcdsa("/private/one.jar", mySigningPair));
+
+      Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    });
+  }
+
+  private async Task WithScopedKeyOnPrivateNuget(Func<HttpClient, IHost, Task> body)
+  {
+    using var host = BuildProxyHost(BuildConfig(scopedPublicKeys:
+    [
+      new CachingProxyConfig.ScopedPublicKeyConfig
+      {
+        PublicKey = PublicKeyOf(mySigningPair), Prefixes = ["/private-nuget/"],
+      },
+    ]));
+    await host.StartAsync();
+    try
+    {
+      using var client = host.GetTestServer().CreateClient();
+      await body(client, host);
+    }
+    finally
+    {
+      await host.StopAsync();
+    }
+  }
+
   // The three states of a key rotation, exercised end to end. The wire format is unchanged in all of
   // them — nothing on the URL says which key was used.
 
@@ -880,7 +998,8 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
   private CachingProxyConfig BuildConfig(
     bool withSignature = true, string? signatureKey = SigningKey, string? publicKeys = null,
     bool withJwt = true,
-    string? publicUrl = ConfiguredPublicUrl)
+    string? publicUrl = ConfiguredPublicUrl,
+    CachingProxyConfig.ScopedPublicKeyConfig[]? scopedPublicKeys = null)
   {
     var upstreamUrl = UrlOf(myUpstreamServer);
     return new CachingProxyConfig
@@ -921,7 +1040,10 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
         Audiences = withJwt ? new[] { Audience } : null,
         JwksUrl = withJwt ? new Uri(UrlOf(myAuthServer), "jwks.json") : null,
         RedirectSignature = withSignature
-          ? new CachingProxyConfig.RedirectSignatureConfig { Key = signatureKey, PublicKeys = publicKeys }
+          ? new CachingProxyConfig.RedirectSignatureConfig
+          {
+            Key = signatureKey, PublicKeys = publicKeys, ScopedPublicKeys = scopedPublicKeys,
+          }
           : null,
       },
     };

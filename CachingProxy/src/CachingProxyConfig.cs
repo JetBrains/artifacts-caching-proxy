@@ -125,6 +125,15 @@ public class CachingProxyConfig
     // other. Not a secret: see RedirectSignaturePublicKeyRing.
     public string? PublicKeys { get; init; }
 
+    // MRI-5563: ECDSA P-256 public keys of other signers - the TeamCity buildserver proxies - that sign
+    // redirects in the very same format, but are honoured only under their own Prefixes. A leak of one such
+    // key pair then reads nothing outside those prefixes. Additive: Key or PublicKeys, the redirector's ring,
+    // is still required. Bound from e.g.
+    //   InboundAuth__RedirectSignature__ScopedPublicKeys__0__PublicKey=<base64 SubjectPublicKeyInfo DER>
+    //   InboundAuth__RedirectSignature__ScopedPublicKeys__0__Prefixes__0=/teamcity-artifacts/
+    // See RedirectSignatureScopedPublicKeys.
+    public ScopedPublicKeyConfig[]? ScopedPublicKeys { get; init; }
+
     // Reject correctly signed URLs that claim an unexpectedly distant expiry. This limits replay if a
     // redirect URL leaks and prevents a buggy redirector from accidentally minting effectively permanent
     // credentials. ClockSkew is applied in addition to this lifetime at validation time.
@@ -133,6 +142,16 @@ public class CachingProxyConfig
     // Tolerance for clock drift between the redirector (which stamps cr_exp) and this proxy when
     // checking expiry. The signature lifetime itself is chosen by the redirector.
     public TimeSpan ClockSkew { get; init; } = TimeSpan.FromSeconds(30);
+  }
+
+  // One RedirectSignatureConfig.ScopedPublicKeys entry (MRI-5563): a single public key, and the inbound path
+  // prefixes (each starting and ending with '/', e.g. "/teamcity-artifacts/") a signature by it may open.
+  public record ScopedPublicKeyConfig
+  {
+    // Base64 of the SubjectPublicKeyInfo DER, exactly one key: rotate by adding a second entry.
+    public string? PublicKey { get; init; }
+
+    public string[]? Prefixes { get; init; }
   }
 
   public CachingProxyPrefix[] Prefixes { get; init; } = [];

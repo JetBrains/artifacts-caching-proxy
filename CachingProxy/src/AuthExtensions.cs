@@ -286,16 +286,21 @@ public static class AuthExtensions
     // Parsed and validated once here, so the per-request path never touches raw key text.
     RedirectSignatureKeyRing? keyRing = null;
     RedirectSignaturePublicKeyRing? publicKeyRing = null;
+    RedirectSignatureScopedPublicKeys? scopedPublicKeys = null;
     if (inboundAuth.RedirectSignature is { } signatureConfig)
     {
+      // ScopedPublicKeys (MRI-5563) are additive: they open only their own prefixes, so on their own every
+      // other gated prefix would still answer 401 to everything - and the redirector would be missing.
       if (string.IsNullOrWhiteSpace(signatureConfig.Key) && string.IsNullOrWhiteSpace(signatureConfig.PublicKeys))
         throw new ArgumentException(
           "InboundAuth.RedirectSignature needs Key, PublicKeys, or both: with neither, no signature " +
-          "could ever verify and every gated prefix would answer 401.");
+          "of the redirector could ever verify and every gated prefix would answer 401. ScopedPublicKeys " +
+          "only add to them, they do not replace them.");
       if (!string.IsNullOrWhiteSpace(signatureConfig.Key))
         keyRing = RedirectSignatureKeyRing.Parse(signatureConfig.Key);
       if (!string.IsNullOrWhiteSpace(signatureConfig.PublicKeys))
         publicKeyRing = RedirectSignaturePublicKeyRing.Parse(signatureConfig.PublicKeys);
+      scopedPublicKeys = RedirectSignatureScopedPublicKeys.Parse(signatureConfig.ScopedPublicKeys, publicKeyRing);
       if (signatureConfig.MaxLifetime <= TimeSpan.Zero)
         throw new ArgumentException("InboundAuth.RedirectSignature.MaxLifetime must be positive.");
       if (signatureConfig.ClockSkew < TimeSpan.Zero)
@@ -326,11 +331,16 @@ public static class AuthExtensions
 
     if (redirectSignature != null)
     {
+      // MRI-5563: a prefix a scoped key owns is never forwarded to JwtBearer, cr_sig or not, so a client JWT
+      // establishes no identity there - not on the gated route, and not in context.User for anything that
+      // reads it later. Decided here rather than in an authorization requirement because the decision is
+      // which credential counts at all, which authentication owns; the 401 then looks like every other one.
       if (validatesJwt)
         authenticationBuilder
           .AddPolicyScheme(CombinedInboundScheme, displayName: null, options =>
             options.ForwardDefaultSelector = context =>
-              context.Request.Query.ContainsKey(RedirectSignatureAuthenticationHandler.SignatureQueryParam)
+              context.Request.Query.ContainsKey(RedirectSignatureAuthenticationHandler.SignatureQueryParam) ||
+              scopedPublicKeys?.OwningPrefix(context) != null
                 ? RedirectSignatureAuthenticationHandler.SchemeName
                 : JwtBearerDefaults.AuthenticationScheme);
 
@@ -342,6 +352,7 @@ public static class AuthExtensions
             options.Config = redirectSignature;
             options.KeyRing = keyRing;
             options.PublicKeyRing = publicKeyRing;
+            options.ScopedPublicKeys = scopedPublicKeys;
             options.Challenge = basicChallenge;
             options.RedirectorUrl = RemoteServers.ParsePublicUrl(cachingProxyConfig!.PublicUrl);
           });

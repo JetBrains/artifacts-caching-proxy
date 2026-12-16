@@ -48,7 +48,7 @@ public sealed class RedirectSignaturePublicKeyRing
       throw new ArgumentException(
         "InboundAuth.RedirectSignature.PublicKeys must contain at least one key (whitespace-separated).");
 
-    var keys = encoded.Select(Decode).ToArray();
+    var keys = encoded.Select(key => Decode(key, Setting)).ToArray();
 
     var duplicate = keys
       .GroupBy(key => key.Fingerprint)
@@ -61,7 +61,14 @@ public sealed class RedirectSignaturePublicKeyRing
     return new RedirectSignaturePublicKeyRing(keys);
   }
 
-  private static Key Decode(string encoded)
+  private const string Setting = "InboundAuth.RedirectSignature.PublicKeys";
+
+  /// <summary>
+  /// One base64 SubjectPublicKeyInfo DER key, imported to prove it is a P-256 public key.
+  /// <paramref name="setting"/> names where it was configured, for the error message; MRI-5563 shares this
+  /// with <see cref="RedirectSignatureScopedPublicKeys"/>.
+  /// </summary>
+  internal static Key Decode(string encoded, string setting)
   {
     byte[] der;
     try
@@ -71,7 +78,7 @@ public sealed class RedirectSignaturePublicKeyRing
     catch (FormatException e)
     {
       throw new ArgumentException(
-        "InboundAuth.RedirectSignature.PublicKeys contains a key that is not base64: " + e.Message +
+        $"{setting} contains a key that is not base64: " + e.Message +
         " Expected base64 of the SubjectPublicKeyInfo DER, as produced by " +
         "`openssl ec -in key.pem -pubout -outform DER | base64 -w0`.");
     }
@@ -82,20 +89,20 @@ public sealed class RedirectSignaturePublicKeyRing
       ecdsa.ImportSubjectPublicKeyInfo(der, out var read);
       if (read != der.Length)
         throw new ArgumentException(
-          $"InboundAuth.RedirectSignature.PublicKeys contains a key with {der.Length - read} trailing " +
+          $"{setting} contains a key with {der.Length - read} trailing " +
           "byte(s) after its SubjectPublicKeyInfo.");
     }
     catch (CryptographicException e)
     {
       throw new ArgumentException(
-        "InboundAuth.RedirectSignature.PublicKeys contains a key that is not a SubjectPublicKeyInfo: " +
+        $"{setting} contains a key that is not a SubjectPublicKeyInfo: " +
         e.Message);
     }
 
     if (ecdsa.KeySize != 256)
       throw new ArgumentException(
-        $"InboundAuth.RedirectSignature.PublicKeys contains a {ecdsa.KeySize}-bit key; the redirector " +
-        "signs with ECDSA P-256.");
+        $"{setting} contains a {ecdsa.KeySize}-bit key; redirect signatures " +
+        "are ECDSA P-256.");
 
     return new Key(der, Fingerprint(der));
   }
@@ -107,15 +114,19 @@ public sealed class RedirectSignaturePublicKeyRing
   public int Matching(byte[] signature, byte[] payload)
   {
     for (var i = 0; i < Keys.Length; i++)
-    {
-      using var ecdsa = ECDsa.Create();
-      ecdsa.ImportSubjectPublicKeyInfo(Keys[i].SubjectPublicKeyInfo, out _);
-      if (ecdsa.VerifyData(payload, signature, HashAlgorithmName.SHA256,
-            DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
+      if (Verifies(Keys[i], signature, payload))
         return i;
-    }
 
     return -1;
+  }
+
+  /// <summary>Whether <paramref name="signature"/>, raw r||s, verifies against <paramref name="key"/>.</summary>
+  internal static bool Verifies(Key key, byte[] signature, byte[] payload)
+  {
+    using var ecdsa = ECDsa.Create();
+    ecdsa.ImportSubjectPublicKeyInfo(key.SubjectPublicKeyInfo, out _);
+    return ecdsa.VerifyData(payload, signature, HashAlgorithmName.SHA256,
+      DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
   }
 
   /// <summary>Fingerprints in configured order, active first — for diagnostic logging.</summary>

@@ -28,6 +28,7 @@ public partial class RemoteServers : EndpointDataSource
       .SelectMany(static auth => auth.UrlPrefixes.Select(urlPrefix => (urlPrefix, auth))).ToArray();
 
     RejectUngatedAncestorsOfGated(config.Prefixes, parsed);
+    RejectUngatedScopedPrefixes(config, parsed, logger);
     var endpoints = new Endpoint[config.Prefixes.Length];
     var hasGatedOciPrefix = false;
     logger.LogInformation("Creating {Count} endpoints", config.Prefixes.Length);
@@ -308,6 +309,50 @@ public partial class RemoteServers : EndpointDataSource
             $"Ungated prefix '{prefixes[open].Prefix}' contains gated prefix '{prefixes[gated].Prefix}' and would serve its cache to anyone.");
       }
     }
+  }
+
+  /// <summary>
+  /// MRI-5563: a prefix of <see cref="CachingProxyConfig.RedirectSignatureConfig.ScopedPublicKeys"/> accepts only
+  /// its scoped keys - but only where authentication is asked at all, on a gated prefix. A caching prefix that
+  /// serves any part of it un-gated would serve it to anyone, so refuse to start. Compared segment by segment,
+  /// ignoring case as routing does, with a template placeholder matching any segment; either way round, since
+  /// a caching prefix inside the scoped one and one containing it both serve its paths. A scoped prefix that
+  /// no caching prefix serves is harmless - nothing is served there - but likely a typo, so it is logged.
+  /// </summary>
+  private static void RejectUngatedScopedPrefixes(CachingProxyConfig config, ParsedPrefix[] parsed, ILogger logger)
+  {
+    var scopedPrefixes = (config.InboundAuth?.RedirectSignature?.ScopedPublicKeys ?? [])
+      .SelectMany(static entry => entry?.Prefixes ?? [])
+      .Where(static prefix => !string.IsNullOrEmpty(prefix))
+      .Distinct(StringComparer.OrdinalIgnoreCase);
+    foreach (var scoped in scopedPrefixes)
+    {
+      var served = false;
+      for (var i = 0; i < parsed.Length; i++)
+      {
+        if (!SegmentsOverlap(parsed[i].Path, scoped)) continue;
+        served = true;
+        if (!parsed[i].IsGated)
+          throw new ArgumentException(
+            $"InboundAuth.RedirectSignature.ScopedPublicKeys prefix '{scoped}' is served by ungated prefix " +
+            $"'{config.Prefixes[i].Prefix}', which would serve it to anyone: a scoped prefix accepts only its " +
+            "scoped keys, so its caching prefix must be IsPrivate.");
+      }
+
+      if (!served)
+        logger.LogWarning("InboundAuth.RedirectSignature.ScopedPublicKeys prefix {Prefix} matches no configured prefix", scoped);
+    }
+  }
+
+  private static bool SegmentsOverlap(string alias, string scoped)
+  {
+    var aliasSegments = alias.Split('/', StringSplitOptions.RemoveEmptyEntries);
+    var scopedSegments = scoped.Split('/', StringSplitOptions.RemoveEmptyEntries);
+    for (var i = 0; i < Math.Min(aliasSegments.Length, scopedSegments.Length); i++)
+      if (!IsPlaceholder(aliasSegments[i]) &&
+          !string.Equals(aliasSegments[i], scopedSegments[i], StringComparison.OrdinalIgnoreCase))
+        return false;
+    return true;
   }
 
   private static Uri PublicRootOf(Uri publicUrl, string prefixPath) =>
