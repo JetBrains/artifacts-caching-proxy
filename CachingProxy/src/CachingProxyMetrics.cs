@@ -146,13 +146,11 @@ public class CachingProxyMetrics
   /// <see cref="RedirectSignatureKeyRing"/>). This is what makes a rotation finishable: the retiring key
   /// may only be dropped once <c>key_role="retiring"</c> stops appearing, and a <c>"mismatch"</c> spike
   /// means the signer moved to a key this side does not hold. Cardinality is bounded by the ring size.
-  /// <para>MRI-5563: a key of <see cref="RedirectSignatureScopedPublicKeys"/> reports <c>"scoped"</c> when it
-  /// opened a path under its prefixes and <c>"out_of_scope"</c> when it signed one outside them - a leaked
-  /// buildserver key or a signer bug, so that one should stay at zero. And <c>"not_owner"</c>, with the
-  /// redirector's key fingerprint, when a key of the redirector's rings signed a path under a scoped key's
-  /// prefix: those prefixes accept only their scoped keys.</para>
+  /// <para>MRI-5563: a key configured on a routed prefix reports <c>"prefix"</c> when it verified there.
+  /// That ring is exclusive to its endpoint; a mismatch reports <c>"mismatch"</c> with fingerprint
+  /// <c>"none"</c>, while the log lists the prefix ring's fingerprints.</para>
   /// </summary>
-  /// <param name="keyRole">"active", "retiring", "scoped", "out_of_scope", "not_owner", or "mismatch".</param>
+  /// <param name="keyRole">"active", "retiring", "prefix", or "mismatch".</param>
   /// <param name="keyFingerprint">Fingerprint of the matched key, or "none" when nothing matched.</param>
   public void IncrementRedirectSignatureVerification(string keyRole, string keyFingerprint)
   {

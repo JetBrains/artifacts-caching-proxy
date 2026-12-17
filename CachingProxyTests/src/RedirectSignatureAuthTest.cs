@@ -606,7 +606,7 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
     });
   }
 
-  // MRI-5563: a prefix listed in ScopedPublicKeys is owned by its scoped key. Here /private-nuget/ is - a
+  // MRI-5563: a prefix with RedirectSignaturePublicKeys is owned by that key ring. Here /private-nuget/ is - a
   // gated prefix like /private/, on the same upstream - with the redirector's HMAC key and JWT validation on.
 
   [Fact]
@@ -660,7 +660,7 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
       var response = await client.GetAsync(Sign("/private-nuget/one.jar"));
 
       Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
-      Assert.Equal([$"not_owner/{RedirectSignatureKeyRing.Fingerprint(SigningKey)}"], verifications.Recorded);
+      Assert.Equal(["mismatch/none"], verifications.Recorded);
     });
   }
 
@@ -687,7 +687,7 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
       Assert.Equal(HttpStatusCode.OK, response.StatusCode);
       Assert.Equal("artifact-body", await response.Content.ReadAsStringAsync());
       Assert.Equal(
-        [$"scoped/{RedirectSignaturePublicKeyRing.Fingerprint(mySigningPair.ExportSubjectPublicKeyInfo())}"],
+        [$"prefix/{RedirectSignaturePublicKeyRing.Fingerprint(mySigningPair.ExportSubjectPublicKeyInfo())}"],
         verifications.Recorded);
     });
   }
@@ -705,13 +705,7 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
 
   private async Task WithScopedKeyOnPrivateNuget(Func<HttpClient, IHost, Task> body)
   {
-    using var host = BuildProxyHost(BuildConfig(scopedPublicKeys:
-    [
-      new CachingProxyConfig.ScopedPublicKeyConfig
-      {
-        PublicKey = PublicKeyOf(mySigningPair), Prefixes = ["/private-nuget/"],
-      },
-    ]));
+    using var host = BuildProxyHost(BuildConfig(privateNugetPublicKeys: PublicKeyOf(mySigningPair)));
     await host.StartAsync();
     try
     {
@@ -999,7 +993,7 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
     bool withSignature = true, string? signatureKey = SigningKey, string? publicKeys = null,
     bool withJwt = true,
     string? publicUrl = ConfiguredPublicUrl,
-    CachingProxyConfig.ScopedPublicKeyConfig[]? scopedPublicKeys = null)
+    string? privateNugetPublicKeys = null)
   {
     var upstreamUrl = UrlOf(myUpstreamServer);
     return new CachingProxyConfig
@@ -1014,7 +1008,8 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
         // A template inside the same scope: every repository under it is fetched with that credential.
         $"/private-t/{{repo}}={upstreamUrl}secure/{{repo}}",
         new CachingProxyPrefix($"/private-redirect={upstreamUrl}secure", Profile: "redirect-all"),
-        new CachingProxyPrefix($"/private-nuget={upstreamUrl}secure", Profile: "rewrite"),
+        new CachingProxyPrefix($"/private-nuget={upstreamUrl}secure", Profile: "rewrite",
+          RedirectSignaturePublicKeys: privateNugetPublicKeys),
         $"/public={upstreamUrl}open",
       ],
       PublicUrl = publicUrl,
@@ -1042,7 +1037,7 @@ public class RedirectSignatureAuthTest : IAsyncLifetime
         RedirectSignature = withSignature
           ? new CachingProxyConfig.RedirectSignatureConfig
           {
-            Key = signatureKey, PublicKeys = publicKeys, ScopedPublicKeys = scopedPublicKeys,
+            Key = signatureKey, PublicKeys = publicKeys,
           }
           : null,
       },

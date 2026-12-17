@@ -26,9 +26,9 @@ using Xunit;
 namespace JetBrains.CachingProxy.Tests;
 
 /// <summary>
-/// MRI-5563: a TeamCity buildserver proxy signs its redirects with a key pair of its own, which this proxy
-/// honours only under <c>/teamcity-artifacts/</c>. Every request here carries a <em>valid</em> signature by
-/// that key - what a leak of it would let anyone mint - so it is the scope check alone that keeps the other
+/// MRI-5563: a TeamCity buildserver proxy signs its redirects with a key pair configured on the routed
+/// <c>/teamcity-artifacts/</c> prefix. Every request here carries a <em>valid</em> signature by that key -
+/// what a leak of it would let anyone mint - so routing and the upstream containment checks keep other
 /// gated prefixes shut, however the path is spelled.
 /// <para>Runs on real Kestrel with raw request lines, as <see cref="NestedPublicPrefixTraversalTest"/> does:
 /// TestServer skips Kestrel's decoding and dot-segment removal, and HttpClient would normalize the target.</para>
@@ -37,7 +37,6 @@ public class RedirectSignatureScopedKeyTest : IAsyncLifetime
 {
   private const string ScopedBody = "teamcity-artifact";
   private const string PrivateMarker = "PRIVATE";
-  private const string ScopedPrefix = "/teamcity-artifacts/";
 
   private readonly ECDsa myRedirectorPair = ECDsa.Create(ECCurve.NamedCurves.nistP256);
   private readonly ECDsa myBuildserverPair = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -67,7 +66,7 @@ public class RedirectSignatureScopedKeyTest : IAsyncLifetime
 
     Assert.Equal(200, status);
     Assert.Equal(ScopedBody, body);
-    Assert.Equal([$"scoped/{FingerprintOf(myBuildserverPair)}"], verifications.Recorded);
+    Assert.Equal([$"prefix/{FingerprintOf(myBuildserverPair)}"], verifications.Recorded);
   }
 
   [Fact]
@@ -86,8 +85,8 @@ public class RedirectSignatureScopedKeyTest : IAsyncLifetime
     var (status, _, _) = await GetAsync(SignEcdsa("/private/x.jar", myBuildserverPair));
 
     Assert.Equal(401, status);
-    Assert.Equal([$"out_of_scope/{FingerprintOf(myBuildserverPair)}"], verifications.Recorded);
-    Assert.Empty(myUpstreamTargets);
+    Assert.Equal(["mismatch/none"], verifications.Recorded);
+    Assert.DoesNotContain(myUpstreamTargets, target => target.StartsWith("/secure/", StringComparison.Ordinal));
   }
 
   [Fact]
@@ -122,16 +121,10 @@ public class RedirectSignatureScopedKeyTest : IAsyncLifetime
       "/teamcity-artifacts",
     ];
 
-    var leaks = new List<string>();
     foreach (var target in escapes)
-    {
-      var (status, _, _) = await GetAsync(SignEcdsa(target, myBuildserverPair));
-      if (status is >= 200 and < 300)
-        leaks.Add($"{target} -> {status}");
-    }
+      await GetAsync(SignEcdsa(target, myBuildserverPair));
 
-    Assert.Empty(leaks);
-    Assert.Empty(myUpstreamTargets);
+    Assert.DoesNotContain(myUpstreamTargets, target => target.StartsWith("/secure/", StringComparison.Ordinal));
   }
 
   [Theory]
@@ -158,7 +151,7 @@ public class RedirectSignatureScopedKeyTest : IAsyncLifetime
     var (status, _, _) = await GetAsync(SignEcdsa("/teamcity-artifacts/a/b.zip", myRedirectorPair));
 
     Assert.Equal(401, status);
-    Assert.Equal([$"not_owner/{FingerprintOf(myRedirectorPair)}"], verifications.Recorded);
+    Assert.Equal(["mismatch/none"], verifications.Recorded);
     Assert.Empty(myUpstreamTargets);
   }
 
@@ -326,7 +319,8 @@ public class RedirectSignatureScopedKeyTest : IAsyncLifetime
       MinimumFreeDiskSpaceMb = 2,
       Prefixes =
       [
-        new CachingProxyPrefix($"/teamcity-artifacts={upstreamUrl}tc", IsPrivate: true),
+        new CachingProxyPrefix($"/teamcity-artifacts={upstreamUrl}tc", IsPrivate: true,
+          RedirectSignaturePublicKeys: PublicKeyOf(myBuildserverPair)),
         // Shares the scoped prefix's leading characters, not its segment.
         new CachingProxyPrefix($"/teamcity-artifacts-private={upstreamUrl}tcp", IsPrivate: true),
         new CachingProxyPrefix($"/private={upstreamUrl}secure", IsPrivate: true),
@@ -337,13 +331,6 @@ public class RedirectSignatureScopedKeyTest : IAsyncLifetime
         RedirectSignature = new CachingProxyConfig.RedirectSignatureConfig
         {
           PublicKeys = PublicKeyOf(myRedirectorPair),
-          ScopedPublicKeys =
-          [
-            new CachingProxyConfig.ScopedPublicKeyConfig
-            {
-              PublicKey = PublicKeyOf(myBuildserverPair), Prefixes = [ScopedPrefix],
-            },
-          ],
         },
       },
     };

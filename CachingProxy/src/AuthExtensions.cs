@@ -246,8 +246,10 @@ public static class AuthExtensions
 
     services.AddAuthorization();
 
+    var hasPrefixKeys = cachingProxyConfig?.Prefixes.Any(prefix =>
+      !string.IsNullOrWhiteSpace(prefix.RedirectSignaturePublicKeys)) == true;
     var inboundAuth = cachingProxyConfig?.InboundAuth;
-    if (inboundAuth == null)
+    if (inboundAuth == null && !hasPrefixKeys)
     {
       // No inbound validation, but a matched-upstream prefix still carries [Authorize]. Register a
       // no-identity default scheme so those requests fail closed with 401 (public prefixes stay anonymous).
@@ -256,6 +258,7 @@ public static class AuthExtensions
         .AddScheme<AuthenticationSchemeOptions, DenyAuthenticationHandler>(DenyAuthenticationHandler.SchemeName, null);
       return services;
     }
+    inboundAuth ??= new CachingProxyConfig.InboundAuthConfig();
 
     // JWT validation is optional, and off in the deployed configuration: a client JWT is validated by the
     // redirector, the only layer that both sees one on a redirected request and checks it against Space
@@ -273,7 +276,7 @@ public static class AuthExtensions
       if (inboundAuth.JwksUrl == null || !inboundAuth.JwksUrl.IsSecureOrLoopback())
         throw new ArgumentException("InboundAuth.JwksUrl must use HTTPS except on loopback.");
     }
-    else if (inboundAuth.RedirectSignature == null)
+    else if (inboundAuth.RedirectSignature == null && !hasPrefixKeys)
     {
       // Neither credential: every gated prefix would 401 with nothing able to unblock it. Refuse to start
       // rather than serve a deployment whose private aliases are all dead.
@@ -286,21 +289,19 @@ public static class AuthExtensions
     // Parsed and validated once here, so the per-request path never touches raw key text.
     RedirectSignatureKeyRing? keyRing = null;
     RedirectSignaturePublicKeyRing? publicKeyRing = null;
-    RedirectSignatureScopedPublicKeys? scopedPublicKeys = null;
     if (inboundAuth.RedirectSignature is { } signatureConfig)
     {
-      // ScopedPublicKeys (MRI-5563) are additive: they open only their own prefixes, so on their own every
-      // other gated prefix would still answer 401 to everything - and the redirector would be missing.
       if (string.IsNullOrWhiteSpace(signatureConfig.Key) && string.IsNullOrWhiteSpace(signatureConfig.PublicKeys))
-        throw new ArgumentException(
-          "InboundAuth.RedirectSignature needs Key, PublicKeys, or both: with neither, no signature " +
-          "of the redirector could ever verify and every gated prefix would answer 401. ScopedPublicKeys " +
-          "only add to them, they do not replace them.");
+      {
+        if (!hasPrefixKeys)
+          throw new ArgumentException(
+            "InboundAuth.RedirectSignature needs Key, PublicKeys, or both: with neither, no signature " +
+            "could ever verify. Configure a global ring or per-prefix RedirectSignaturePublicKeys.");
+      }
       if (!string.IsNullOrWhiteSpace(signatureConfig.Key))
         keyRing = RedirectSignatureKeyRing.Parse(signatureConfig.Key);
       if (!string.IsNullOrWhiteSpace(signatureConfig.PublicKeys))
         publicKeyRing = RedirectSignaturePublicKeyRing.Parse(signatureConfig.PublicKeys);
-      scopedPublicKeys = RedirectSignatureScopedPublicKeys.Parse(signatureConfig.ScopedPublicKeys, publicKeyRing);
       if (signatureConfig.MaxLifetime <= TimeSpan.Zero)
         throw new ArgumentException("InboundAuth.RedirectSignature.MaxLifetime must be positive.");
       if (signatureConfig.ClockSkew < TimeSpan.Zero)
@@ -308,14 +309,16 @@ public static class AuthExtensions
     }
 
     var redirectSignature = inboundAuth.RedirectSignature;
+    var hasRedirectSignatures = redirectSignature != null || hasPrefixKeys;
 
     // The default scheme is the one credential this deployment accepts. When it accepts both, it is a
     // policy scheme that forwards each request to whichever handler its credentials fit - cr_sig present
-    // => the signature handler, otherwise JwtBearer - so a single [Authorize] on the prefix takes either.
+    // or a routed prefix ring exists => the signature handler, otherwise JwtBearer - so a single [Authorize]
+    // on the prefix takes either.
     // The two never coexist on one request anyway: the JWT is dropped on the cross-host redirect that
     // carries the signature.
     var defaultScheme = validatesJwt
-      ? (redirectSignature != null ? CombinedInboundScheme : JwtBearerDefaults.AuthenticationScheme)
+      ? (hasRedirectSignatures ? CombinedInboundScheme : JwtBearerDefaults.AuthenticationScheme)
       : RedirectSignatureAuthenticationHandler.SchemeName;
     var authenticationBuilder = services.AddAuthentication(defaultScheme);
 
@@ -329,18 +332,16 @@ public static class AuthExtensions
     // same, whichever scheme produced it.
     var basicChallenge = $"Basic realm=\"{hostEnvironment.ApplicationName}\"";
 
-    if (redirectSignature != null)
+    if (hasRedirectSignatures)
     {
-      // MRI-5563: a prefix a scoped key owns is never forwarded to JwtBearer, cr_sig or not, so a client JWT
-      // establishes no identity there - not on the gated route, and not in context.User for anything that
-      // reads it later. Decided here rather than in an authorization requirement because the decision is
-      // which credential counts at all, which authentication owns; the 401 then looks like every other one.
+      // A prefix ring is exclusive, so its endpoint always uses the signature handler, cr_sig or not. A
+      // client JWT therefore establishes no identity there, including for anything that reads context.User.
       if (validatesJwt)
         authenticationBuilder
           .AddPolicyScheme(CombinedInboundScheme, displayName: null, options =>
             options.ForwardDefaultSelector = context =>
               context.Request.Query.ContainsKey(RedirectSignatureAuthenticationHandler.SignatureQueryParam) ||
-              scopedPublicKeys?.OwningPrefix(context) != null
+              RemoteServers.GetRemoteServer(context)?.RedirectSignaturePublicKeys != null
                 ? RedirectSignatureAuthenticationHandler.SchemeName
                 : JwtBearerDefaults.AuthenticationScheme);
 
@@ -349,12 +350,11 @@ public static class AuthExtensions
           RedirectSignatureAuthenticationHandler.SchemeName,
           options =>
           {
-            options.Config = redirectSignature;
+            options.Config = redirectSignature ?? new CachingProxyConfig.RedirectSignatureConfig();
             options.KeyRing = keyRing;
             options.PublicKeyRing = publicKeyRing;
-            options.ScopedPublicKeys = scopedPublicKeys;
             options.Challenge = basicChallenge;
-            options.RedirectorUrl = RemoteServers.ParsePublicUrl(cachingProxyConfig!.PublicUrl);
+            options.RedirectorUrl = RemoteServers.ParsePublicUrl(cachingProxyConfig?.PublicUrl);
           });
     }
 

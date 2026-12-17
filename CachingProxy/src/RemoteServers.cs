@@ -28,7 +28,6 @@ public partial class RemoteServers : EndpointDataSource
       .SelectMany(static auth => auth.UrlPrefixes.Select(urlPrefix => (urlPrefix, auth))).ToArray();
 
     RejectUngatedAncestorsOfGated(config.Prefixes, parsed);
-    RejectUngatedScopedPrefixes(config, parsed, logger);
     var endpoints = new Endpoint[config.Prefixes.Length];
     var hasGatedOciPrefix = false;
     logger.LogInformation("Creating {Count} endpoints", config.Prefixes.Length);
@@ -37,6 +36,13 @@ public partial class RemoteServers : EndpointDataSource
       var prefix = config.Prefixes[i];
       var (trimmedPrefix, remoteUri, matched, isGated, template) = parsed[i];
       var matchedAuth = matched?.Value;
+      var redirectSignaturePublicKeys = string.IsNullOrWhiteSpace(prefix.RedirectSignaturePublicKeys) ? null
+        : RedirectSignaturePublicKeyRing.Parse(prefix.RedirectSignaturePublicKeys,
+          $"Prefixes[{i}].RedirectSignaturePublicKeys");
+      if (redirectSignaturePublicKeys != null && !isGated)
+        throw new ArgumentException(
+          $"Prefix '{prefix.Prefix}' configures RedirectSignaturePublicKeys but is not private. " +
+          "A prefix with redirect-signature keys must be gated with IsPrivate=true or a matched UpstreamAuth.");
       if (matchedAuth != null && !remoteUri.IsSecureOrLoopback())
         throw new ArgumentException(
           $"Authenticated upstream '{remoteUri}' must use HTTPS except on loopback.");
@@ -60,6 +66,7 @@ public partial class RemoteServers : EndpointDataSource
         // label - which Prometheus reads as no label at all, forking a series off the "none" bucket.
         ProfileName = profileName,
         DefaultNamespace = prefix.DefaultNamespace,
+        RedirectSignaturePublicKeys = redirectSignaturePublicKeys,
         Retention = ParseRetention(prefix),
         UrlRewrite = publicUri == null ? null
           : new UpstreamUrlRewrite(remoteUri, publicUri, OtherRoots(config.Prefixes, parsed, i, publicUrl!)),
@@ -311,49 +318,6 @@ public partial class RemoteServers : EndpointDataSource
     }
   }
 
-  /// <summary>
-  /// MRI-5563: a prefix of <see cref="CachingProxyConfig.RedirectSignatureConfig.ScopedPublicKeys"/> accepts only
-  /// its scoped keys - but only where authentication is asked at all, on a gated prefix. A caching prefix that
-  /// serves any part of it un-gated would serve it to anyone, so refuse to start. Compared segment by segment,
-  /// ignoring case as routing does, with a template placeholder matching any segment; either way round, since
-  /// a caching prefix inside the scoped one and one containing it both serve its paths. A scoped prefix that
-  /// no caching prefix serves is harmless - nothing is served there - but likely a typo, so it is logged.
-  /// </summary>
-  private static void RejectUngatedScopedPrefixes(CachingProxyConfig config, ParsedPrefix[] parsed, ILogger logger)
-  {
-    var scopedPrefixes = (config.InboundAuth?.RedirectSignature?.ScopedPublicKeys ?? [])
-      .SelectMany(static entry => entry?.Prefixes ?? [])
-      .Where(static prefix => !string.IsNullOrEmpty(prefix))
-      .Distinct(StringComparer.OrdinalIgnoreCase);
-    foreach (var scoped in scopedPrefixes)
-    {
-      var served = false;
-      for (var i = 0; i < parsed.Length; i++)
-      {
-        if (!SegmentsOverlap(parsed[i].Path, scoped)) continue;
-        served = true;
-        if (!parsed[i].IsGated)
-          throw new ArgumentException(
-            $"InboundAuth.RedirectSignature.ScopedPublicKeys prefix '{scoped}' is served by ungated prefix " +
-            $"'{config.Prefixes[i].Prefix}', which would serve it to anyone: a scoped prefix accepts only its " +
-            "scoped keys, so its caching prefix must be IsPrivate.");
-      }
-
-      if (!served)
-        logger.LogWarning("InboundAuth.RedirectSignature.ScopedPublicKeys prefix {Prefix} matches no configured prefix", scoped);
-    }
-  }
-
-  private static bool SegmentsOverlap(string alias, string scoped)
-  {
-    var aliasSegments = alias.Split('/', StringSplitOptions.RemoveEmptyEntries);
-    var scopedSegments = scoped.Split('/', StringSplitOptions.RemoveEmptyEntries);
-    for (var i = 0; i < Math.Min(aliasSegments.Length, scopedSegments.Length); i++)
-      if (!IsPlaceholder(aliasSegments[i]) &&
-          !string.Equals(aliasSegments[i], scopedSegments[i], StringComparison.OrdinalIgnoreCase))
-        return false;
-    return true;
-  }
 
   private static Uri PublicRootOf(Uri publicUrl, string prefixPath) =>
     new(publicUrl.AbsoluteUri + prefixPath.TrimStart('/') + '/', UriKind.Absolute);
@@ -453,6 +417,9 @@ public partial class RemoteServers : EndpointDataSource
     /// metric can slice a request by (see <see cref="CachingProxyMetrics.IncrementRequests"/>).
     /// </summary>
     public string? ProfileName { get; init; }
+
+    /// <summary>The ECDSA keys authorized for this routed prefix, or null when it uses the global inbound ring.</summary>
+    public RedirectSignaturePublicKeyRing? RedirectSignaturePublicKeys { get; init; }
 
     /// <summary>
     /// The namespace an unqualified OCI repository name expands into (Docker Hub's <c>library</c>), or null

@@ -22,16 +22,10 @@ public class RedirectSignatureOptions : AuthenticationSchemeOptions
   public CachingProxyConfig.RedirectSignatureConfig Config { get; set; } = null!;
 
   // Config.Key and Config.PublicKeys parsed and validated once at startup, so the per-request path
-  // never re-encodes key material. At least one is non-null whenever this scheme is registered.
+  // never re-encodes key material. They may be null when a per-prefix key is the only signature source.
   public RedirectSignatureKeyRing? KeyRing { get; set; }
 
   public RedirectSignaturePublicKeyRing? PublicKeyRing { get; set; }
-
-  /// <summary>
-  /// MRI-5563: Config.ScopedPublicKeys, parsed at startup like the two rings. Null when none is configured;
-  /// never the only key material, it is additive to them.
-  /// </summary>
-  public RedirectSignatureScopedPublicKeys? ScopedPublicKeys { get; set; }
 
   public string? Challenge { get; set; }
 
@@ -43,10 +37,10 @@ public class RedirectSignatureOptions : AuthenticationSchemeOptions
 }
 
 /// <summary>
-/// Validates HMAC-signed redirects issued by the cache-redirector. The redirector, after validating a
-/// client JWT itself, hands the client a 307 to this proxy with two extra query parameters:
+/// Validates signed redirects issued by the cache-redirector or by a key configured on the routed prefix. The
+/// redirector, after validating a client JWT itself, hands the client a 307 to this proxy with two extra query parameters:
 /// <c>cr_exp</c> (Unix-seconds expiry) and <c>cr_sig</c>
-/// (<c>base64url(HMAC-SHA256(key, path_and_query + "\n" + cr_exp))</c>), where <c>path_and_query</c> is
+/// (<c>base64url(HMAC-SHA256(key, path_and_query + "\n" + cr_exp))</c> or raw ECDSA P-256), where <c>path_and_query</c> is
 /// the request line as it arrives here with the two <c>cr_*</c> parameters removed. Because the client
 /// follows the 307 to a different host, its <c>Authorization</c> header (the JWT) is dropped en route, so
 /// this signature is the only credential a redirected request carries — it must therefore be sufficient
@@ -58,9 +52,8 @@ public class RedirectSignatureOptions : AuthenticationSchemeOptions
 /// has an overlap window. Which key matched is reported (log + metric) but never taken from the request.
 /// </para>
 /// <para>
-/// The redirector's ring may also be ECDSA public keys, <see cref="RedirectSignaturePublicKeyRing"/> (MRI-6068),
-/// and other signers' public keys, <see cref="RedirectSignatureScopedPublicKeys"/>, are honoured only under their
-/// own path prefixes (MRI-5563).
+/// A <see cref="RemoteServers.RemoteServer.RedirectSignaturePublicKeys"/> ring on the selected endpoint is
+/// exclusive: only those keys verify there. Without one, the global HMAC and ECDSA rings apply as before.
 /// </para>
 /// </summary>
 public sealed class RedirectSignatureAuthenticationHandler(
@@ -98,6 +91,7 @@ public sealed class RedirectSignatureAuthenticationHandler(
 
   private AuthenticateResult Verify()
   {
+    var prefixKeys = RemoteServers.GetRemoteServer(Context)?.RedirectSignaturePublicKeys;
     // cr_exp is used verbatim (as the string that arrived on the wire) in the signed payload, so a
     // valid signature pins the exact bytes the redirector signed; it is only additionally parsed as a
     // number for the expiry check.
@@ -105,10 +99,11 @@ public sealed class RedirectSignatureAuthenticationHandler(
     var signature = Request.Query[SignatureQueryParam].ToString();
     if (string.IsNullOrEmpty(expiry) || string.IsNullOrEmpty(signature))
     {
-      // MRI-5563: on an owned prefix the CombinedInbound scheme forwards here even without cr_sig, so a client
-      // JWT never reaches JwtBearer. No identity, so the prefix's [Authorize] answers 401, as for no credential.
-      if (Request.Headers.Authorization.Count > 0 && Options.ScopedPublicKeys?.OwningPrefix(Context) is { } owned)
-        Logger.LogInformation("Ignoring the Authorization header: prefix {Prefix} accepts only its scoped keys", owned);
+      // When a route has its own ring, CombinedInbound forwards here even without cr_sig, so a client JWT
+      // never reaches JwtBearer. No identity, so the prefix's [Authorize] answers 401, as for no credential.
+      if (Request.Headers.Authorization.Count > 0 && prefixKeys != null)
+        Logger.LogInformation("Ignoring the Authorization header: prefix {Prefix} accepts only its configured redirect-signature keys",
+          RemoteServers.GetRemoteServer(Context)?.Prefix);
       return AuthenticateResult.NoResult();
     }
 
@@ -119,44 +114,27 @@ public sealed class RedirectSignatureAuthenticationHandler(
     // values outside its range, turning a bad credential into a 500 response.
     var nowUnixSeconds = timeProvider.GetUtcNow().ToUnixTimeSeconds();
     if (expiryUnixSeconds < nowUnixSeconds - Options.Config.ClockSkew.TotalSeconds)
-      return Expired(signature, expiry);
+      return prefixKeys != null ? Fail("signature expired") : Expired(signature, expiry);
     if (expiryUnixSeconds > nowUnixSeconds + Options.Config.MaxLifetime.TotalSeconds + Options.Config.ClockSkew.TotalSeconds)
       return Fail("signature expiry exceeds the maximum lifetime");
 
-    var outcome = MatchingKey(signature, expiry, includeScoped: true, out var keyRole, out var keyFingerprint,
-      out var scopedKey);
+    var outcome = MatchingKey(signature, expiry, prefixKeys, out var keyRole, out var keyFingerprint);
     if (outcome == SignatureCheck.Malformed)
       return Fail("cr_sig is not valid base64url");
 
     if (outcome == SignatureCheck.Matched)
     {
-      // MRI-5563: a genuine signature by a scoped key, on a path outside its prefixes - a leaked key, or a
-      // signer bug. Its own metric tag, as either wants looking at.
-      if (scopedKey != null && !scopedKey.Allows(Context))
-      {
-        metrics.IncrementRedirectSignatureVerification("out_of_scope", keyFingerprint);
-        return Fail($"signature key {keyFingerprint} is not allowed for this path");
-      }
-
-      // MRI-5563: and the other way round, the redirector's own key on a prefix a scoped key owns. TeamCity
-      // decides who reads its artifacts; the redirector, which signs for any jetbrains.team JWT, does not.
-      if (scopedKey == null && Options.ScopedPublicKeys?.OwningPrefix(Context) is { } owned)
-      {
-        metrics.IncrementRedirectSignatureVerification("not_owner", keyFingerprint);
-        return Fail($"prefix {owned} accepts only its scoped keys");
-      }
-
       // Counted, not logged: a retiring-key match is a successful request on every artifact fetch.
       metrics.IncrementRedirectSignatureVerification(keyRole, keyFingerprint);
 
       // Only a DNS name: it becomes the authority of the links we store. A signed bad value is a redirector
-      // bug, so the request is still served, with the configured host. Only the redirector's: a scoped signer
-      // is not a redirector deployment, and its key must not choose where our stored links point.
+      // bug, so the request is still served, with the configured host. A per-prefix signer is not a redirector
+      // deployment, and its key must not choose where our stored links point.
       var publicHost = Request.Query[PublicHostQueryParam].ToString();
       if (publicHost.Length > 0)
       {
-        if (scopedKey != null)
-          Logger.LogWarning("Ignoring {Param} signed by scoped key {Fingerprint}", PublicHostQueryParam, keyFingerprint);
+        if (prefixKeys != null)
+          Logger.LogWarning("Ignoring {Param} signed by per-prefix key {Fingerprint}", PublicHostQueryParam, keyFingerprint);
         else if (Uri.CheckHostName(publicHost) == UriHostNameType.Dns)
           Context.Items[CachingProxyConstants.PublicHostItemKey] = publicHost.ToLowerInvariant();
         else
@@ -179,8 +157,10 @@ public sealed class RedirectSignatureAuthenticationHandler(
   private string RingFingerprints() => string.Join(", ",
     new[]
     {
-      Options.KeyRing?.ToString(), Options.PublicKeyRing?.ToString(),
-      Options.ScopedPublicKeys is { } scoped ? $"scoped: {scoped}" : null,
+      RemoteServers.GetRemoteServer(Context)?.RedirectSignaturePublicKeys is { } prefixKeys
+        ? $"prefix: {prefixKeys}"
+        : Options.KeyRing?.ToString(),
+      RemoteServers.GetRemoteServer(Context)?.RedirectSignaturePublicKeys == null ? Options.PublicKeyRing?.ToString() : null,
     }.Where(one => one != null));
 
   private enum SignatureCheck { Malformed, Mismatch, Matched }
@@ -190,14 +170,13 @@ public sealed class RedirectSignatureAuthenticationHandler(
   // matched, not secret. The two rings are tried in turn because a signature carries nothing that says
   // which kind it is, and both are live while the redirector moves between them.
   //
-  // MRI-5563: with includeScoped, the scoped keys last, so a redirector signature never pays for them. A
-  // match there comes back as scopedKey, role "scoped": the caller still has to check the path against it.
-  private SignatureCheck MatchingKey(string signature, string expiry, bool includeScoped, out string role,
-    out string fingerprint, out RedirectSignatureScopedPublicKeys.ScopedKey? scopedKey)
+  // A routed prefix ring is exclusive: it replaces both global rings for that endpoint. The router has
+  // already selected the alias and its fixed upstream; there is no second path matcher here.
+  private SignatureCheck MatchingKey(string signature, string expiry, RedirectSignaturePublicKeyRing? prefixKeys,
+    out string role, out string fingerprint)
   {
     role = "";
     fingerprint = "";
-    scopedKey = null;
 
     byte[] providedSignature;
     try
@@ -210,6 +189,16 @@ public sealed class RedirectSignatureAuthenticationHandler(
     }
 
     var signedPayload = Encoding.UTF8.GetBytes($"{PathAndQueryWithoutSignatureParams()}\n{expiry}");
+
+    if (prefixKeys != null)
+    {
+      var index = prefixKeys.Matching(providedSignature, signedPayload);
+      if (index < 0)
+        return SignatureCheck.Mismatch;
+      role = "prefix";
+      fingerprint = prefixKeys.Keys[index].Fingerprint;
+      return SignatureCheck.Matched;
+    }
 
     var keys = Options.KeyRing?.Keys ?? [];
     for (var i = 0; i < keys.Length; i++)
@@ -231,14 +220,6 @@ public sealed class RedirectSignatureAuthenticationHandler(
       }
     }
 
-    if (includeScoped && Options.ScopedPublicKeys?.Matching(providedSignature, signedPayload) is { } scoped)
-    {
-      role = "scoped";
-      fingerprint = scoped.Key.Fingerprint;
-      scopedKey = scoped;
-      return SignatureCheck.Matched;
-    }
-
     return SignatureCheck.Mismatch;
   }
 
@@ -246,13 +227,12 @@ public sealed class RedirectSignatureAuthenticationHandler(
   /// An expired signature: a failure, and for one we signed, the redirector URL to renew it at - see
   /// <see cref="HandleChallengeAsync"/>. Ours is the common case, a client resuming a slow download on the
   /// signed URL after it expired (CACHE-REDIRECTOR-4Q), so it is logged as information when it can be renewed.
-  /// <para>Only the redirector's keys count as ours here (MRI-5563), and only off a scoped key's prefixes: the
-  /// redirector does not sign those, and its signature would not be honoured there anyway.</para>
+  /// <para>Only the global rings count as ours here. Expired signatures on an endpoint with its own ring are
+  /// rejected before this method is called: that key is not a redirector credential.</para>
   /// </summary>
   private AuthenticateResult Expired(string signature, string expiry)
   {
-    if (MatchingKey(signature, expiry, includeScoped: false, out _, out _, out _) != SignatureCheck.Matched ||
-        Options.ScopedPublicKeys?.OwningPrefix(Context) != null ||
+    if (MatchingKey(signature, expiry, prefixKeys: null, out _, out _) != SignatureCheck.Matched ||
         RedirectorUrlForThisRequest() is not { } renewAt)
       return Fail("signature expired");
 

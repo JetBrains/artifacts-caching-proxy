@@ -41,21 +41,21 @@ public sealed class RedirectSignaturePublicKeyRing
   /// Parses base64 SubjectPublicKeyInfo DER, whitespace-separated. Every key is imported here so a
   /// malformed or non-P-256 one fails startup rather than 401ing every private download later.
   /// </summary>
-  public static RedirectSignaturePublicKeyRing Parse(string? raw)
+  public static RedirectSignaturePublicKeyRing Parse(string? raw, string setting = Setting)
   {
     var encoded = RedirectSignatureKeyRing.Split(raw);
     if (encoded.Length == 0)
       throw new ArgumentException(
-        "InboundAuth.RedirectSignature.PublicKeys must contain at least one key (whitespace-separated).");
+        $"{setting} must contain at least one key (whitespace-separated).");
 
-    var keys = encoded.Select(key => Decode(key, Setting)).ToArray();
+    var keys = encoded.Select(key => Decode(key, setting)).ToArray();
 
     var duplicate = keys
       .GroupBy(key => key.Fingerprint)
       .FirstOrDefault(group => group.Count() > 1);
     if (duplicate != null)
       throw new ArgumentException(
-        "InboundAuth.RedirectSignature.PublicKeys lists the same key more than once (fingerprint: " +
+        $"{setting} lists the same key more than once (fingerprint: " +
         $"{duplicate.Key}). Use one entry per distinct key.");
 
     return new RedirectSignaturePublicKeyRing(keys);
@@ -66,7 +66,7 @@ public sealed class RedirectSignaturePublicKeyRing
   /// <summary>
   /// One base64 SubjectPublicKeyInfo DER key, imported to prove it is a P-256 public key.
   /// <paramref name="setting"/> names where it was configured, for the error message; MRI-5563 shares this
-  /// with <see cref="RedirectSignatureScopedPublicKeys"/>.
+  /// between the global and per-prefix key rings.
   /// </summary>
   internal static Key Decode(string encoded, string setting)
   {

@@ -70,7 +70,7 @@ public class CachingProxyConfig
   //    validated explicitly; the token-signing public keys are fetched from a JSON Web Key Set (JWKS)
   //    endpoint (e.g. https://jetbrains.team/oauth/jwks.json) and cached/refreshed automatically, so key
   //    rotation needs no redeploy. Any JWKS key type (RSA/EC) is accepted.
-  //  * RedirectSignature - the HMAC on a redirect the cache-redirector already authorized.
+  //  * RedirectSignature - the HMAC or ECDSA signature on a redirect the cache-redirector already authorized.
   //
   // The deployed configuration sets only RedirectSignature: a client JWT is validated by the redirector
   // alone, which is the only layer that sees one on the common redirected path and the only one that can
@@ -105,9 +105,9 @@ public class CachingProxyConfig
     public bool ValidatesJwt => Issuer != null || Audiences != null || JwksUrl != null;
   }
 
-  // Shared-secret HMAC verification of cache-redirector signed links. The signature covers the
-  // request line (path + query, minus the cr_exp/cr_sig parameters themselves) plus the expiry, so a
-  // signed URL authorizes exactly one path until it expires and cannot be replayed against another.
+  // Verification of cache-redirector signed links. The signature covers the request line (path + query,
+  // minus the cr_exp/cr_sig parameters themselves) plus the expiry, so a signed URL authorizes exactly one
+  // path until it expires and cannot be replayed against another.
   public record RedirectSignatureConfig
   {
     // The HMAC-SHA256 key(s), shared out-of-band with the redirector (its CR_SIGNING_KEY). Same value,
@@ -125,14 +125,6 @@ public class CachingProxyConfig
     // other. Not a secret: see RedirectSignaturePublicKeyRing.
     public string? PublicKeys { get; init; }
 
-    // MRI-5563: ECDSA P-256 public keys of other signers - the TeamCity buildserver proxies - that sign
-    // redirects in the very same format, but are honoured only under their own Prefixes. A leak of one such
-    // key pair then reads nothing outside those prefixes. Additive: Key or PublicKeys, the redirector's ring,
-    // is still required. Bound from e.g.
-    //   InboundAuth__RedirectSignature__ScopedPublicKeys__0__PublicKey=<base64 SubjectPublicKeyInfo DER>
-    //   InboundAuth__RedirectSignature__ScopedPublicKeys__0__Prefixes__0=/teamcity-artifacts/
-    // See RedirectSignatureScopedPublicKeys.
-    public ScopedPublicKeyConfig[]? ScopedPublicKeys { get; init; }
 
     // Reject correctly signed URLs that claim an unexpectedly distant expiry. This limits replay if a
     // redirect URL leaks and prevents a buggy redirector from accidentally minting effectively permanent
@@ -144,15 +136,6 @@ public class CachingProxyConfig
     public TimeSpan ClockSkew { get; init; } = TimeSpan.FromSeconds(30);
   }
 
-  // One RedirectSignatureConfig.ScopedPublicKeys entry (MRI-5563): a single public key, and the inbound path
-  // prefixes (each starting and ending with '/', e.g. "/teamcity-artifacts/") a signature by it may open.
-  public record ScopedPublicKeyConfig
-  {
-    // Base64 of the SubjectPublicKeyInfo DER, exactly one key: rotate by adding a second entry.
-    public string? PublicKey { get; init; }
-
-    public string[]? Prefixes { get; init; }
-  }
 
   public CachingProxyPrefix[] Prefixes { get; init; } = [];
 
