@@ -31,16 +31,12 @@ public sealed class UpstreamAuthorizationProvider(
     if (auth == null)
       return null;
 
-    // Google workload identity mode: Artifact Registry takes an OAuth access token as the Basic password under
-    // the fixed username "oauth2accesstoken", Cloud Storage only as Bearer.
     if (auth.IsGoogleWorkloadIdentity)
     {
       if (googleTokenProvider == null)
         return null;
       var googleToken = await googleTokenProvider.GetTokenAsync(auth.GoogleWorkloadIdentityAudience!, ct);
-      return auth.IsGoogleCloudStorage
-        ? new AuthenticationHeaderValue("Bearer", googleToken)
-        : new BasicAuthenticationHeaderValue("oauth2accesstoken", googleToken);
+      return new AuthenticationHeaderValue("Bearer", googleToken);
     }
 
     // CodeArtifact mode: the endpoint host names the domain, and CodeArtifact takes its token as the Basic
