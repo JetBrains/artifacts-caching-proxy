@@ -10,6 +10,7 @@ sources:
   - CachingProxy/src/RemoteProxy.cs@branch:derigel/MRI-6135-zipball-profile
 added: 2026-12-10
 procedure: true
+helpful: 1
 ---
 
 # How to review a pull request on artifacts-caching-proxy
