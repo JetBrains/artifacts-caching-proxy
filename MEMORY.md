@@ -6,5 +6,5 @@
 - [[config/caching-proxy-settings]] How the config binder handles unknown or removed configuration keys
 - [[caching/oci-self-redirect]] OCI self-redirects in RemoteProxy and which caching profiles follow them
 - [[caching/local-cache-writes]] Temp-file naming and move-into-place when two fetches write the same cache key
-- [[caching/github-profile-rules]] The github.com caching profile in CachingProxy/appsettings.json uses a version-shaped regex (`v?\d+(?:\.\d+)+[0-9A-Za-z.
-- [[caching/caching-profile-matching]] Profile rules are matched against the request path, and the first matching rule wins; a request with no matching rule is
+- [[caching/github-profile-rules]] Which github.com ref shapes the caching profile treats as tags, and how the version-shaped regex treats branches such as `6.1.x`
+- [[caching/caching-profile-matching]] Caching profile rules are matched against the request path, the first matching rule wins, and a request with no match is cached forever
