@@ -173,6 +173,10 @@ public static class AuthExtensions
       throw new ArgumentException(
         $"UpstreamAuth '{name}' mixes GoogleWorkloadIdentityAudience with CodeArtifact/ClientId/Username/Password/PrivateKey. " +
         "An entry authenticates one way only.");
+    if (!auth.IsGoogleCloudStorage && auth.UrlPrefixes.Any(UpstreamAuth.IsCloudStoragePrefix))
+      throw new ArgumentException(
+        $"UpstreamAuth '{name}' mixes Cloud Storage UrlPrefixes with other hosts, which take the token as Basic, not Bearer. " +
+        "Put Cloud Storage in an entry of its own.");
   }
 
   // One domain per entry, since the token is per domain; every other mode's fields would be ignored, so they
