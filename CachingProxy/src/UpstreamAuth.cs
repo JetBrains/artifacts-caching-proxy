@@ -47,7 +47,9 @@ namespace JetBrains.CachingProxy;
 /// exchanges that same AWS identity for a Google federated access token at the named workload identity pool
 /// provider (see <see cref="GoogleFederatedTokenClient"/>) and sends <c>Authorization: Basic
 /// base64(oauth2accesstoken:token)</c>, which Google Artifact Registry accepts for Maven and, at its token
-/// endpoint, for Docker. The pool decides which AWS roles get in, so no Google key is configured.</para>
+/// endpoint, for Docker. Cloud Storage answers that with 401 and takes the token only as <c>Authorization: Bearer
+/// token</c>, so an entry whose <see cref="UrlPrefixes"/> are all on <c>storage.googleapis.com</c> sends that
+/// instead. The pool decides which AWS roles get in, so no Google key is configured.</para>
 ///
 /// <para>Whichever mode, an entry gates the prefixes it matches behind a validated inbound client JWT
 /// (see <see cref="RemoteServers"/>) - including an account that only buys rate limit on an otherwise
@@ -112,6 +114,17 @@ public record UpstreamAuth
 
   // True when this entry exchanges the AWS identity for a Google federated token.
   public bool IsGoogleWorkloadIdentity => !string.IsNullOrEmpty(GoogleWorkloadIdentityAudience);
+
+  // Startup rejects an entry that mixes Cloud Storage with other hosts, so this is all or nothing.
+  public bool IsGoogleCloudStorage => UrlPrefixes.Length > 0 && UrlPrefixes.All(IsCloudStoragePrefix);
+
+  // Path-style (storage.googleapis.com/<bucket>/) or virtual-hosted (<bucket>.storage.googleapis.com/).
+  public static bool IsCloudStoragePrefix(string urlPrefix)
+  {
+    var host = urlPrefix.Split('/', 2)[0];
+    return host.Equals("storage.googleapis.com", StringComparison.OrdinalIgnoreCase) ||
+           host.EndsWith(".storage.googleapis.com", StringComparison.OrdinalIgnoreCase);
+  }
 
   // The domain of the first CodeArtifact UrlPrefix, or null outside CodeArtifact mode. A method, not a
   // property, so configuration binding and JSON serialization never see it.

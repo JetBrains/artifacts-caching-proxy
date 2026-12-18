@@ -26,6 +26,7 @@ public class UpstreamGoogleWorkloadIdentityTest
   private const string Audience =
     "//iam.googleapis.com/projects/544788055534/locations/global/workloadIdentityPools/artifacts-caching-proxy/providers/aws-proxy-roles";
   private const string UrlPrefix = "europe-west1-maven.pkg.dev/jetbrains-cache-redirector/maven-all/";
+  private const string StorageUrlPrefix = "storage.googleapis.com/jetbrains-cache-redirector-files/";
 
   private static void Configure(params (string Key, string Value)[] settings)
   {
@@ -59,6 +60,18 @@ public class UpstreamGoogleWorkloadIdentityTest
     var exception = Assert.Throws<ArgumentException>(() =>
       Configure(("GoogleWorkloadIdentityAudience", Audience), (key, value)));
     Assert.Contains("authenticates one way only", exception.Message);
+  }
+
+  [Fact]
+  public void A_Cloud_Storage_Entry_Is_Complete() =>
+    Configure(("GoogleWorkloadIdentityAudience", Audience), ("UrlPrefixes:0", StorageUrlPrefix));
+
+  [Fact]
+  public void Mixing_Cloud_Storage_With_Another_Host_Is_Rejected()
+  {
+    var exception = Assert.Throws<ArgumentException>(() =>
+      Configure(("GoogleWorkloadIdentityAudience", Audience), ("UrlPrefixes:1", StorageUrlPrefix)));
+    Assert.Contains("Cloud Storage", exception.Message);
   }
 
   [Fact]
@@ -206,6 +219,21 @@ public class UpstreamGoogleWorkloadIdentityTest
     Assert.Equal("Basic", header.Scheme);
     Assert.Equal(Convert.ToBase64String(Encoding.UTF8.GetBytes("oauth2accesstoken:ya29.tok-1")), header.Parameter);
     Assert.Equal(Audience, Assert.Single(client.Calls));
+  }
+
+  [Theory]
+  [InlineData(StorageUrlPrefix)]
+  [InlineData("jetbrains-cache-redirector-files.storage.googleapis.com/")]
+  public async Task Cloud_Storage_Gets_The_Token_As_Bearer(string urlPrefix)
+  {
+    var (provider, _, _) = CreateProvider();
+
+    var header = await provider.GetAuthorizationHeaderAsync(
+      new UpstreamAuth { UrlPrefixes = [urlPrefix], GoogleWorkloadIdentityAudience = Audience }, CancellationToken.None);
+
+    Assert.NotNull(header);
+    Assert.Equal("Bearer", header.Scheme);
+    Assert.Equal("ya29.tok-1", header.Parameter);
   }
 
   [Fact]
