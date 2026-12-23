@@ -69,6 +69,20 @@ public class RedirectSignaturePrefixKeyEndToEndTest : IAsyncLifetime
     Assert.Equal([$"prefix/{FingerprintOf(myBuildserverPair)}"], verifications.Recorded);
   }
 
+  [Theory]
+  [InlineData("/Checked.%28263.0.20261223.142425%29.zip", "/Checked.(263.0.20261223.142425).zip")]
+  [InlineData("/Checked.(263.0.20261223.142425).zip", "/Checked.(263.0.20261223.142425).zip")]
+  [InlineData("/UploadingAndSigning$Layout.jar", "/UploadingAndSigning$Layout.jar")]
+  [InlineData("/UploadingAndSigning%24Layout.jar", "/UploadingAndSigning$Layout.jar")]
+  public async Task TeamCity_Artifact_Names_With_Parentheses_Or_A_Dollar_Are_Served(string name, string upstreamName)
+  {
+    var (status, body, _) = await GetAsync(SignEcdsa("/teamcity-artifacts/a" + name, myBuildserverPair));
+
+    Assert.Equal(200, status);
+    Assert.Equal(TeamCityArtifactBody, body);
+    Assert.EndsWith("/a" + upstreamName, Uri.UnescapeDataString(Assert.Single(myUpstreamTargets)));
+  }
+
   [Fact]
   public async Task Prefix_Key_Signature_With_A_Query_Is_Served()
   {

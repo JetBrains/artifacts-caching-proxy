@@ -75,6 +75,9 @@ public class S3RequestSignerTest
     "/flatcontainer/jetbrains.lifetimes/2027.1.0/jetbrains.lifetimes.2027.1.0.nupkg")]
   // Reserved characters are encoded once, an escape is not encoded twice, '~' stays.
   [InlineData("/a+b/c%20d/e~f", "/a%2Bb/c%20d/e~f")]
+  [InlineData("/a(1).zip", "/a%281%29.zip")]
+  [InlineData("/a%281%29.zip", "/a%281%29.zip")]
+  [InlineData("/a$b.jar", "/a%24b.jar")]
   public void The_Uri_Sent_Is_The_Canonical_One(string path, string expected)
   {
     using var request = new HttpRequestMessage(HttpMethod.Get, "https://b.s3.eu-west-1.amazonaws.com" + path);
