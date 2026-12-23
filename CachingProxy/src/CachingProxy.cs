@@ -105,7 +105,7 @@ public class CachingProxy
       var followsSelfRedirects = RemoteProxy.FollowsSelfRedirects(remoteServer.Profile);
       using var keyLock = HttpMethods.IsHead(context.Request.Method)
         ? new KeyLock(KeyLockState.Bypass, null)
-        : await myKeyLocks.AcquireAsync(cacheKey, followsSelfRedirects, context.RequestAborted);
+        : await myKeyLocks.AcquireAsync(cacheKey, RemoteProxy.MayBeSentBack(context, remoteServer, UtcNow), context.RequestAborted);
       if (keyLock.BypassReason != KeyLockBypassReason.None)
         myMetrics.IncrementKeyLockBypass(keyLock.BypassReason, remoteServer.ProfileName);
       switch (keyLock.State)

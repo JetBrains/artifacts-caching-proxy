@@ -264,6 +264,11 @@ public class UpstreamTestServer : IAsyncLifetime
         res.ContentType = MediaTypeNames.Text.Plain;
         await res.WriteAsync("slow-content");
       })
+      .MapVerb("HEAD", "slow-body.bin", (_, res, _) =>
+      {
+        res.ContentLength = (long)SlowBodyChunks * SlowBodyChunkSize;
+        return Task.CompletedTask;
+      })
       .MapGet("slow-body.bin", async (req, res, data) =>
       {
         Interlocked.Increment(ref SlowBodyRequestCount);

@@ -60,7 +60,7 @@ public class S3CachingMiddlewareTest(UpstreamTestServer upstreamServer)
     CacheDuration? distributedCacheDuration = null, TimeSpan? refreshAfter = null, CacheDuration? prefixCacheDuration = null,
     bool varyByAccept = false, long? multipartThresholdBytes = null, int? multipartPartSizeBytes = null,
     string? publicUrl = null, string? retention = null, TimeProvider? timeProvider = null, string? storageClass = null,
-    bool oci = false, long? requestTimeoutSec = null)
+    bool oci = false, long? requestTimeoutSec = null, TimeSpan? selfRedirectWhileSignatureLasts = null)
   {
     // When a freshness window is requested, drive it through a profile with a catch-all rule (so every
     // /real path is revalidated after the window) — mirroring how the disk tests exercise revalidation.
@@ -80,6 +80,8 @@ public class S3CachingMiddlewareTest(UpstreamTestServer upstreamServer)
       profiles["docker"] = new CachingProfile { Oci = true };
       prefix = new CachingProxyPrefix($"/v2/real={upstreamServer.Url}", prefixCacheDuration, Profile: "docker", Retention: retention);
     }
+
+    prefix = prefix with { SelfRedirectWhileSignatureLasts = selfRedirectWhileSignatureLasts };
 
     var config = new CachingProxyConfig
     {
@@ -321,6 +323,78 @@ public class S3CachingMiddlewareTest(UpstreamTestServer upstreamServer)
       upstreamServer.SlowBodyChunks = 20;
       upstreamServer.SlowBodyChunkDelayMs = 200;
     }
+  }
+
+  [Theory]
+  [InlineData("GET", 300, true)]
+  [InlineData("GET", 100, false)]
+  [InlineData("GET", null, false)]
+  [InlineData("HEAD", 300, false)]
+  public async Task A_Prefix_Setting_Sends_A_Queued_Get_Back_While_Its_Signature_Lasts(string method, int? signatureLeftSec, bool sentBack)
+  {
+    upstreamServer.SlowBodyChunks = 8;
+    upstreamServer.SlowBodyChunkDelayMs = 500;
+    try
+    {
+      var server = CreateServer(signedLinks: false, requestTimeoutSec: 1, selfRedirectWhileSignatureLasts: TimeSpan.FromSeconds(200));
+      var path = "/real/slow-body.bin" +
+        (signatureLeftSec is { } left ? $"?cr_exp={DateTimeOffset.UtcNow.AddSeconds(left).ToUnixTimeSeconds()}" : "");
+      var requestsBefore = upstreamServer.SlowBodyRequestCount;
+      var filling = server.CreateRequest(path).GetAsync();
+      while (upstreamServer.SlowBodyRequestCount == requestsBefore)
+        await Task.Delay(20);
+
+      using var queued = await server.CreateRequest(path).SendAsync(method);
+      if (sentBack)
+      {
+        Assert.Equal(HttpStatusCode.TemporaryRedirect, queued.StatusCode);
+        Assert.Equal(path, queued.Headers.Location?.OriginalString);
+        AssertStatusHeader(queued, CachingProxyStatus.UPSTREAM_PENDING);
+      }
+      else
+        Assert.Equal(HttpStatusCode.OK, queued.StatusCode);
+      using var filled = await filling;
+    }
+    finally
+    {
+      upstreamServer.SlowBodyChunks = 20;
+      upstreamServer.SlowBodyChunkDelayMs = 200;
+    }
+  }
+
+  [Fact]
+  public async Task A_Head_Already_Cached_Does_Not_Queue_Behind_A_Fill()
+  {
+    upstreamServer.SlowBodyChunks = 8;
+    upstreamServer.SlowBodyChunkDelayMs = 500;
+    try
+    {
+      var server = CreateServer(signedLinks: false);
+      using (var first = await server.CreateRequest("/real/slow-body.bin").SendAsync(HttpMethod.Head.Method))
+        AssertStatusHeader(first, CachingProxyStatus.MISS);
+      var requestsBefore = upstreamServer.SlowBodyRequestCount;
+      var filling = server.CreateRequest("/real/slow-body.bin").GetAsync();
+      while (upstreamServer.SlowBodyRequestCount == requestsBefore)
+        await Task.Delay(20);
+
+      using var head = await server.CreateRequest("/real/slow-body.bin").SendAsync(HttpMethod.Head.Method);
+      Assert.False(filling.IsCompleted);
+      Assert.Equal(HttpStatusCode.OK, head.StatusCode);
+      AssertStatusHeader(head, CachingProxyStatus.HIT);
+      using var filled = await filling;
+    }
+    finally
+    {
+      upstreamServer.SlowBodyChunks = 20;
+      upstreamServer.SlowBodyChunkDelayMs = 200;
+    }
+  }
+
+  [Fact]
+  public void A_Self_Redirect_Limit_Within_The_Request_Timeout_Is_Refused()
+  {
+    var error = Assert.ThrowsAny<Exception>(() => CreateServer(signedLinks: false, selfRedirectWhileSignatureLasts: TimeSpan.FromSeconds(20)));
+    Assert.Contains("SelfRedirectWhileSignatureLasts", error.ToString());
   }
 
   [Fact]

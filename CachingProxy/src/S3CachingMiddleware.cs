@@ -131,6 +131,14 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
         return;
       }
 
+      // A HEAD that a cached entry can answer does not queue behind a GET's fill.
+      if (isHead && RemoteProxy.IsReplayable(await responseCache.GetCachedStatusCode(s3Key, context.RequestAborted), isHead))
+      {
+        using var none = await remoteProxy.ProcessAsync(context, s3Key, remoteServer.CacheDuration, upstreamUri,
+          remoteServer.Auth, rule, remoteServer.Profile);
+        return;
+      }
+
       // Coalesce concurrent misses: only one request per S3 prefix-partition probes S3, fetches
       // upstream and uploads, while the rest wait here and then serve from the now-populated cache —
       // this is what keeps a thundering herd from amplifying into many GetObject/PutObject calls
@@ -138,7 +146,8 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
       // to its "aa/bb" prefix) so a concurrent HEAD and GET share one probe; the only verb-specific
       // outputs (large-object HEAD head, GET redirect) are cheap local work.
       var followsSelfRedirects = RemoteProxy.FollowsSelfRedirects(remoteServer.Profile);
-      using var keyLock = await myKeyLocks.AcquireAsync(s3Key, followsSelfRedirects, context.RequestAborted);
+      using var keyLock = await myKeyLocks.AcquireAsync(s3Key,
+        RemoteProxy.MayBeSentBack(context, remoteServer, timeProvider.GetUtcNow()), context.RequestAborted);
       if (keyLock.BypassReason != KeyLockBypassReason.None)
         metrics.IncrementKeyLockBypass(keyLock.BypassReason, remoteServer.ProfileName);
       if (keyLock.State == KeyLockState.SendBack)

@@ -9,6 +9,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -43,17 +44,26 @@ public class RedirectSignaturePrefixKeyEndToEndTest : IAsyncLifetime
 
   private readonly WebApplication myUpstreamServer;
   private readonly ConcurrentQueue<string> myUpstreamTargets = new();
+  private readonly TaskCompletionSource myReleaseSlowBodies = new(TaskCreationOptions.RunContinuationsAsynchronously);
   private string myTempDirectory = "";
   private IHost? myProxyHost;
 
   public RedirectSignaturePrefixKeyEndToEndTest()
   {
-    myUpstreamServer = BuildKestrel(router => router.MapGet("{*path}", (req, res, _) =>
+    myUpstreamServer = BuildKestrel(router => router.MapGet("{*path}", async (req, res, _) =>
     {
       var target = req.HttpContext.Features.Get<IHttpRequestFeature>()!.RawTarget;
       myUpstreamTargets.Enqueue(target);
+      if (target.Contains("slow", StringComparison.Ordinal))
+      {
+        res.ContentLength = TeamCityArtifactBody.Length;
+        await res.Body.FlushAsync();
+        await myReleaseSlowBodies.Task;
+        await res.WriteAsync(TeamCityArtifactBody);
+        return;
+      }
       // Everything outside the TeamCity artifacts stands for another private prefix.
-      return res.WriteSizedAsync(target.StartsWith("/tc/", StringComparison.Ordinal) ? TeamCityArtifactBody : PrivateMarker);
+      await res.WriteSizedAsync(target.StartsWith("/tc/", StringComparison.Ordinal) ? TeamCityArtifactBody : PrivateMarker);
     }));
   }
 
@@ -81,6 +91,44 @@ public class RedirectSignaturePrefixKeyEndToEndTest : IAsyncLifetime
     Assert.Equal(200, status);
     Assert.Equal(TeamCityArtifactBody, body);
     Assert.EndsWith("/a" + upstreamName, Uri.UnescapeDataString(Assert.Single(myUpstreamTargets)));
+  }
+
+  [Fact]
+  public async Task A_Get_Queued_Behind_A_Fill_Is_Sent_Back_To_Its_Own_Signed_Url()
+  {
+    var target = SignEcdsa("/teamcity-artifacts/a/slow.%28263.0%29.zip", myBuildserverPair);
+    var first = GetAsync(target);
+    await WaitForUpstreamRequestsAsync(1);
+
+    var (status, _, location) = await GetAsync(target);
+    Assert.Equal(307, status);
+    Assert.Equal(target, location);
+
+    myReleaseSlowBodies.SetResult();
+    Assert.Equal((200, TeamCityArtifactBody, null), await first);
+    Assert.Equal((200, TeamCityArtifactBody, null), await GetAsync(location!));
+    Assert.Single(myUpstreamTargets);
+  }
+
+  [Fact]
+  public async Task A_Get_Whose_Signature_Runs_Out_Fetches_Its_Own_Copy_Instead()
+  {
+    var first = GetAsync(SignEcdsa("/teamcity-artifacts/a/slow.zip", myBuildserverPair));
+    await WaitForUpstreamRequestsAsync(1);
+
+    var second = GetAsync(SignEcdsa("/teamcity-artifacts/a/slow.zip", myBuildserverPair, DateTimeOffset.UtcNow.AddMinutes(3)));
+    await WaitForUpstreamRequestsAsync(2);
+
+    myReleaseSlowBodies.SetResult();
+    Assert.Equal((200, TeamCityArtifactBody, null), await first);
+    Assert.Equal((200, TeamCityArtifactBody, null), await second);
+  }
+
+  private async Task WaitForUpstreamRequestsAsync(int count)
+  {
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    while (myUpstreamTargets.Count < count)
+      await Task.Delay(20, timeout.Token);
   }
 
   [Fact]
@@ -331,10 +379,12 @@ public class RedirectSignaturePrefixKeyEndToEndTest : IAsyncLifetime
     {
       LocalCachePath = myTempDirectory,
       MinimumFreeDiskSpaceMb = 2,
+      RequestTimeoutSec = 1,
       Prefixes =
       [
         new CachingProxyPrefix($"/teamcity-artifacts={upstreamUrl}tc", IsPrivate: true,
-          RedirectSignaturePublicKeys: PublicKeyOf(myBuildserverPair)),
+          RedirectSignaturePublicKeys: PublicKeyOf(myBuildserverPair),
+          SelfRedirectWhileSignatureLasts: TimeSpan.FromSeconds(200)),
         // Shares the prefix-key prefix's leading characters, not its segment.
         new CachingProxyPrefix($"/teamcity-artifacts-private={upstreamUrl}tcp", IsPrivate: true),
         new CachingProxyPrefix($"/private={upstreamUrl}secure", IsPrivate: true),

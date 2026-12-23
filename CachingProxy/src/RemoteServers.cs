@@ -46,6 +46,10 @@ public partial class RemoteServers : EndpointDataSource
       if (matchedAuth != null && !remoteUri.IsSecureOrLoopback())
         throw new ArgumentException(
           $"Authenticated upstream '{remoteUri}' must use HTTPS except on loopback.");
+      // The next request waits its turn too, and has to authenticate after that.
+      if (prefix.SelfRedirectWhileSignatureLasts is { } left && left <= TimeSpan.FromSeconds(config.RequestTimeoutSec))
+        throw new ArgumentException(
+          $"Prefix '{prefix.Prefix}': SelfRedirectWhileSignatureLasts must be longer than RequestTimeoutSec ({config.RequestTimeoutSec} s).");
       var profile = ResolveProfile(prefix.Profile, config.CachingProfiles);
       var profileName = profile == null ? null : prefix.Profile;
       ValidateDefaultNamespace(prefix, profile);
@@ -68,6 +72,7 @@ public partial class RemoteServers : EndpointDataSource
         DefaultNamespace = prefix.DefaultNamespace,
         RedirectSignaturePublicKeys = redirectSignaturePublicKeys,
         Retention = ParseRetention(prefix),
+        SelfRedirectWhileSignatureLasts = prefix.SelfRedirectWhileSignatureLasts,
         UrlRewrite = publicUri == null ? null
           : new UpstreamUrlRewrite(remoteUri, publicUri, OtherRoots(config.Prefixes, parsed, i, publicUrl!)),
         UpstreamTemplate = template,
@@ -429,6 +434,9 @@ public partial class RemoteServers : EndpointDataSource
 
     /// <summary>Null keeps the global cleanup and leaves S3 objects untagged.</summary>
     public RetentionPolicy? Retention { get; init; }
+
+    /// <summary>See <see cref="CachingProxyPrefix"/>.</summary>
+    public TimeSpan? SelfRedirectWhileSignatureLasts { get; init; }
 
     /// <summary>The rewrite of this prefix's upstream root to its public URL, or null for a prefix without one.</summary>
     public UpstreamUrlRewrite? UrlRewrite { get; init; }
