@@ -166,7 +166,8 @@ public class S3CachingMiddleware(RequestDelegate requestDelegate, IAmazonS3 amaz
       // Nothing known yet for this object: probe S3 with the ranged prefetch (HEAD and GET alike).
       // The shared-key check also serves as the post-lock re-check for the verb-agnostic values (a
       // leader's inlined small object or negative result), so waiters serve those without re-probing.
-      if (await responseCache.GetCachedStatusCode(s3Key, context.RequestAborted) == null &&
+      // A HEAD miss leaves a head without a body there, which cannot answer a GET, so a GET still probes.
+      if (!RemoteProxy.IsReplayable(await responseCache.GetCachedStatusCode(s3Key, context.RequestAborted), isHead) &&
           await ProbeAsync(s3Key, context.RequestAborted) is { } probed)
       {
         using var s3Object = probed;
