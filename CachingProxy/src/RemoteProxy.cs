@@ -637,7 +637,7 @@ public partial class RemoteProxy(
   public static bool MayBeSentBack(HttpContext context, RemoteServers.RemoteServer server, DateTimeOffset now) =>
     FollowsSelfRedirects(server.Profile) ||
     server.SelfRedirectWhileSignatureLasts is { } atLeast && HttpMethods.IsGet(context.Request.Method) &&
-    RedirectSignatureAuthenticationHandler.TimeLeft(context.Request, now) >= atLeast;
+    RedirectSignatureAuthenticationHandler.Lasts(context.Request, now, atLeast);
 
   /// <summary>
   /// Answers a request that went around its key lock (see <see cref="KeyLockState.Bypass"/>) straight from the

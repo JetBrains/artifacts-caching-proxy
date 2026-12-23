@@ -362,6 +362,17 @@ public class S3CachingMiddlewareTest(UpstreamTestServer upstreamServer)
     }
   }
 
+  [Theory]
+  [InlineData(long.MaxValue)]
+  [InlineData(long.MinValue)]
+  public async Task An_Expiry_Outside_The_Range_Of_Dates_Is_No_Error(long expiry)
+  {
+    var server = CreateServer(signedLinks: false, selfRedirectWhileSignatureLasts: TimeSpan.FromSeconds(200));
+    using var response = await server.CreateRequest($"/real/a.jar?cr_exp={expiry}").GetAsync();
+    Assert.Equal(HttpStatusCode.TemporaryRedirect, response.StatusCode);
+    AssertStatusHeader(response, CachingProxyStatus.MISS);
+  }
+
   [Fact]
   public async Task A_Head_Already_Cached_Does_Not_Queue_Behind_A_Fill()
   {

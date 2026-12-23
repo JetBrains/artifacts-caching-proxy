@@ -67,11 +67,13 @@ public sealed class RedirectSignatureAuthenticationHandler(
 
   public const string EdgeSignatureQueryParam = "cr_esig";
 
-  /// <summary>How long the request's signature stays valid, not counting the clock skew; null without one.</summary>
-  public static TimeSpan? TimeLeft(HttpRequest request, DateTimeOffset now) =>
-    long.TryParse(request.Query[ExpiryQueryParam].ToString(), out var expiry)
-      ? TimeSpan.FromSeconds((double)expiry - now.ToUnixTimeSeconds())
-      : null;
+  /// <summary>
+  /// Whether the request's signature stays valid for <paramref name="atLeast"/>, not counting the clock skew. False
+  /// without one. In Unix seconds, as in <see cref="Verify"/>: a public prefix gets here with any value.
+  /// </summary>
+  public static bool Lasts(HttpRequest request, DateTimeOffset now, TimeSpan atLeast) =>
+    long.TryParse(request.Query[ExpiryQueryParam].ToString(), out var expiry) &&
+    expiry >= now.ToUnixTimeSeconds() + (long)atLeast.TotalSeconds;
 
   /// <summary>
   /// MRI-4855: the host of the redirector deployment that signed the request, when it is not the one
