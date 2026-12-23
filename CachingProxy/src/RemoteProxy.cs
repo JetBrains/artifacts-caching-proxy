@@ -38,8 +38,8 @@ public partial class RemoteProxy(
   RegistryTokenProvider? registryTokenProvider = null,
   S3RequestSigner? s3Signer = null)
 {
-  // ':' is for OCI digest references ("/blobs/sha256:<hex>").
-  [GeneratedRegex(@"^([\x20a-zA-Z_\-0-9./+@:!~]|%[0-9a-fA-F]{2})+$", RegexOptions.Compiled)]
+  // ':' is for OCI digest references ("/blobs/sha256:<hex>"), '(', ')' and '$' for TeamCity artifact names.
+  [GeneratedRegex(@"^([\x20a-zA-Z_\-0-9./+@:!~()$]|%[0-9a-fA-F]{2})+$", RegexOptions.Compiled)]
   private static partial Regex OurGoodPathChars { get; }
 
   // An escaped ALPHA, DIGIT, '-', '.', '_' or '~'. Kestrel has already decoded the path once, so one left here
