@@ -67,6 +67,12 @@ public sealed class RedirectSignatureAuthenticationHandler(
 
   public const string EdgeSignatureQueryParam = "cr_esig";
 
+  /// <summary>How long the request's signature stays valid, not counting the clock skew; null without one.</summary>
+  public static TimeSpan? TimeLeft(HttpRequest request, DateTimeOffset now) =>
+    long.TryParse(request.Query[ExpiryQueryParam].ToString(), out var expiry)
+      ? TimeSpan.FromSeconds((double)expiry - now.ToUnixTimeSeconds())
+      : null;
+
   /// <summary>
   /// MRI-4855: the host of the redirector deployment that signed the request, when it is not the one
   /// <see cref="CachingProxyConfig.PublicUrl"/> names. Sandbox and Production share this proxy, so this is how a link it

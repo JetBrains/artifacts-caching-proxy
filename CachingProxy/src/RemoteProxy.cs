@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Extensions;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Logging;
 using Microsoft.Net.Http.Headers;
 using Sentry;
@@ -630,6 +631,15 @@ public partial class RemoteProxy(
   public static bool FollowsSelfRedirects(CachingProfile? profile) => profile is { Oci: true };
 
   /// <summary>
+  /// Whether this request may get <see cref="RedirectToSelfAsync"/> once it has queued for its budget. Outside OCI
+  /// only a GET: the TeamCity agent's HEAD takes nothing but a 200.
+  /// </summary>
+  public static bool MayBeSentBack(HttpContext context, RemoteServers.RemoteServer server, DateTimeOffset now) =>
+    FollowsSelfRedirects(server.Profile) ||
+    server.SelfRedirectWhileSignatureLasts is { } atLeast && HttpMethods.IsGet(context.Request.Method) &&
+    RedirectSignatureAuthenticationHandler.TimeLeft(context.Request, now) >= atLeast;
+
+  /// <summary>
   /// Answers a request that went around its key lock (see <see cref="KeyLockState.Bypass"/>) straight from the
   /// upstream, storing nothing. Only the permit holder probes or writes the store: that keeps the S3 work per
   /// prefix within the partition lock, and a fill nobody tracks can neither duplicate the holder's upload nor
@@ -676,10 +686,17 @@ public partial class RemoteProxy(
       {
         Headers =
         {
-          Location = UriHelper.GetEncodedPathAndQuery(context.Request),
+          Location = RequestTarget(context),
           CacheControl = "no-store",
         }
       }, rule);
+
+  // As it arrived: the signature covers the client's own escaping, and "%28" would be encoded back as "(".
+  // Not a target that starts with "//", which a Location would read as another host.
+  private static string RequestTarget(HttpContext context) =>
+    context.Features.Get<IHttpRequestFeature>()?.RawTarget is ['/', not ('/' or '\\'), ..] rawTarget
+      ? rawTarget
+      : UriHelper.GetEncodedPathAndQuery(context.Request);
 
   // The size of the content a cached head stands for. A redirect describes something it does not carry, so
   // it states that size on an internal header instead (see S3CachingMiddleware.RedirectToBucket); anything

@@ -65,7 +65,7 @@ public readonly struct KeyLock(KeyLockState state, IDisposable? permit, KeyLockB
 /// and its own timers restart on each hop. For the same reason an OCI request that waited never starts upstream
 /// work of its own (see <see cref="KeyLockState.AcquiredAfterWaiting"/>): queue and upstream timeout back to back
 /// would be twice the budget without a head.</para>
-/// <para>Any other client fetches on its own instead (see <see cref="RemoteProxy.FollowsSelfRedirects"/>), and so
+/// <para>Any other client fetches on its own instead (see <see cref="RemoteProxy.MayBeSentBack"/>), and so
 /// does a request queued only behind other keys of its partition, which nobody is filling. A request that goes
 /// around the lock relays the upstream body and stores nothing (see <see cref="RemoteProxy.RelayWithoutStoringAsync"/>),
 /// so the partition still bounds the S3 work per prefix.</para>
