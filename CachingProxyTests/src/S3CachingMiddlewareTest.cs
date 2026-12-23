@@ -241,6 +241,22 @@ public class S3CachingMiddlewareTest(UpstreamTestServer upstreamServer)
   }
 
   [Fact]
+  public async Task A_Head_Before_The_First_Get_Does_Not_Make_Later_Gets_Fetch_A_Large_Object_Again()
+  {
+    var server = CreateServer(signedLinks: true, multipartThresholdBytes: 9, multipartPartSizeBytes: 4);
+
+    using (var head = await server.CreateRequest("/real/sized.jar").SendAsync(HttpMethod.Head.Method))
+      AssertStatusHeader(head, CachingProxyStatus.MISS);
+    using (var first = await server.CreateRequest("/real/sized.jar").SendAsync(HttpMethod.Get.Method))
+      Assert.Equal("sized.jar", await first.Content.ReadAsStringAsync());
+    Assert.Equal(3, myS3.UploadPartCalls);
+
+    using var second = await server.CreateRequest("/real/sized.jar").SendAsync(HttpMethod.Get.Method);
+    Assert.Equal("sized.jar", await second.Content.ReadAsStringAsync());
+    Assert.Equal(3, myS3.UploadPartCalls);
+  }
+
+  [Fact]
   public async Task Get_Miss_Uploads_A_Large_Chunked_Object_In_Parts_Without_Streaming_It()
   {
     // No upstream Content-Length (chunked), so the body is spooled to a temp file first and the part
